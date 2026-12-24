@@ -10,7 +10,7 @@ use crate::exl3::safetensors::{Dtype, Sidecars, TensorStore};
 use crate::exl3::trellis::{forward_cpu, reconstruct_exl3, TrellisView};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `AUTO_RECONSTRUCT_THRESHOLD` from `EXL3_RUNTIME_AND_TESTS.md`: rows at or below this use fused dequant-GEMV,
 /// above it a reconstructed dense GEMM is cheaper.
@@ -418,6 +418,22 @@ pub struct PleTable {
     pub padded_beyond_config: bool,
 }
 
+fn ngram_tensor_info(info: &crate::exl3::safetensors::TensorInfo) -> NgramTensorInfo {
+    NgramTensorInfo {
+        name: info.name.clone(),
+        dtype: info.dtype.clone(),
+        shape: info.shape.clone(),
+        nbytes: info.nbytes(),
+    }
+}
+
+fn ngram_shard_prefix(name: &str) -> Option<String> {
+    let rest = name.strip_suffix(".trellis")?;
+    let (prefix, idx) = rest.rsplit_once(".shard_")?;
+    idx.parse::<usize>().ok()?;
+    Some(prefix.to_string())
+}
+
 fn parse_shape_value(v: &serde_json::Value) -> Option<Vec<usize>> {
     if let Some(arr) = v.as_array() {
         if arr.iter().all(|x| x.is_u64()) {
@@ -456,6 +472,62 @@ fn declared_shape_from_config(root: &Path, tensor: &str) -> Option<Vec<usize>> {
     let bytes = std::fs::read(root.join("config.json")).ok()?;
     let cfg: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     find_declared_shape(&cfg, tensor)
+}
+
+/// One head/metadata tensor in an EXL3-KFC n-gram/PLE sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NgramTensorInfo {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub nbytes: usize,
+}
+
+/// One packed trellis table shard in an EXL3-KFC n-gram/PLE sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NgramShardInfo {
+    pub name: String,
+    pub rows: usize,
+    pub row_words: usize,
+    pub dtype: Dtype,
+    pub nbytes: usize,
+}
+
+/// Header-derived model of an EXL3-KFC offloaded n-gram/PLE sidecar (`ngram_embedding.safetensors`,
+/// metadata `format=exl3_ngram_trellis`). Its `.trellis` tensors are host-resident lookup-table shards, not
+/// EXL3 linear modules, and are excluded from linear discovery. Dimensions always come from the safetensors
+/// headers; metadata rows/row_dim are reported separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NgramEmbedding {
+    pub path: PathBuf,
+    pub format: Option<String>,
+    pub version: Option<String>,
+    /// `K` metadata parsed as a rate (`8` -> 8 bpw).
+    pub k_rate: Option<KRate>,
+    pub codebook: Option<Codebook>,
+    /// Metadata `row_dim` (e.g. 128).
+    pub row_dim: Option<usize>,
+    /// Metadata `rows` (informational; actual rows are the header sum in `rows`).
+    pub declared_rows: Option<usize>,
+    /// Metadata `shard_rows`.
+    pub shard_rows: Option<usize>,
+    /// Actual row count summed from the shard tensor headers (authoritative).
+    pub rows: usize,
+    /// Packed words per row from the shard headers (all shards must agree).
+    pub row_words: Option<usize>,
+    pub shards: Vec<NgramShardInfo>,
+    pub table_bytes: usize,
+    pub head_bias: Option<NgramTensorInfo>,
+    pub head_offsets: Option<NgramTensorInfo>,
+    pub head_vocab_sizes: Option<NgramTensorInfo>,
+    pub layer_multipliers: Option<NgramTensorInfo>,
+    pub head_offsets_values: Option<Vec<i64>>,
+    pub head_vocab_sizes_values: Option<Vec<i64>>,
+    pub layer_multipliers_values: Option<Vec<i64>>,
+    pub head_bytes: usize,
+    /// All tensor payload bytes in the sidecar file (table shards + head tensors).
+    pub total_bytes: usize,
+    pub prefix: Option<String>,
 }
 
 /// Honest memory accounting: every byte is a real allocation (or a documented reservation), and device workspace
@@ -524,9 +596,11 @@ impl Exl3Model {
         let mut linear_keys = Vec::new();
         let mut codebooks_used = HashSet::new();
         for name in store.names() {
+            if store.is_ngram_tensor(name) { continue; }
             if let Some(key) = name.strip_suffix(".trellis") {
                 let meta = inspect_linear(&store, key).with_context(|| format!("inspecting {key}"))?;
                 manifest.check_module(key, &meta.trellis_shape, meta.codebook, meta.rate)?;
+                manifest.check_module_scales(key, meta.k, meta.n, meta.has_bias)?;
                 codebooks_used.insert(meta.codebook.id());
                 linear_keys.push(key.to_string());
             }
@@ -564,6 +638,120 @@ impl Exl3Model {
             declared_shape,
             padded_beyond_config,
         }))
+    }
+
+    /// Header-derived metadata for the EXL3-KFC offloaded n-gram/PLE sidecar when present. The sidecar's
+    /// `.trellis` shard tensors are `exl3_ngram_trellis` lookup tables (no `suh`/`svh`), not linear modules.
+    pub fn ngram_embedding(&self) -> Result<Option<NgramEmbedding>> {
+        let ngram_path = self.store.sidecars().ngram_embedding.as_deref();
+        let shard = self.store.shards().iter().find(|s| {
+            ngram_path == Some(s.path())
+                || s.metadata().get("format").is_some_and(|f| f == "exl3_ngram_trellis")
+        });
+        let Some(shard) = shard else { return Ok(None) };
+        let meta = shard.metadata();
+        let is_ngram = meta.get("format").is_some_and(|f| f == "exl3_ngram_trellis")
+            || shard.names().any(|n| self.store.is_ngram_tensor(n));
+        if !is_ngram { return Ok(None); }
+
+        let parse_usize = |key: &str| -> Result<Option<usize>> {
+            match meta.get(key) {
+                None => Ok(None),
+                Some(raw) => raw.trim().parse::<usize>().map(Some)
+                    .map_err(|e| anyhow::anyhow!("ngram_embedding.safetensors metadata {key}={raw:?}: {e}")),
+            }
+        };
+        let k_rate = match meta.get("K") {
+            None => None,
+            Some(raw) => {
+                let k: f32 = raw.trim().parse()
+                    .map_err(|e| anyhow::anyhow!("ngram_embedding.safetensors metadata K={raw:?}: {e}"))?;
+                Some(KRate::from_f32(k).ok_or_else(|| anyhow::anyhow!("ngram_embedding.safetensors: invalid K={raw:?}"))?)
+            }
+        };
+        let codebook = match meta.get("codebook") {
+            None => None,
+            Some(raw) => Some(Codebook::parse(raw)
+                .ok_or_else(|| anyhow::anyhow!("ngram_embedding.safetensors: unknown codebook {raw:?}"))?),
+        };
+        let row_dim = parse_usize("row_dim")?;
+        let declared_rows = parse_usize("rows")?;
+        let shard_rows = parse_usize("shard_rows")?;
+
+        let mut names: Vec<&str> = shard.names().collect();
+        names.sort_unstable();
+        let mut ngram = NgramEmbedding {
+            path: shard.path().to_path_buf(),
+            format: meta.get("format").cloned(),
+            version: meta.get("version").cloned(),
+            k_rate,
+            codebook,
+            row_dim,
+            declared_rows,
+            shard_rows,
+            rows: 0,
+            row_words: None,
+            shards: Vec::new(),
+            table_bytes: 0,
+            head_bias: None,
+            head_offsets: None,
+            head_vocab_sizes: None,
+            layer_multipliers: None,
+            head_offsets_values: None,
+            head_vocab_sizes_values: None,
+            layer_multipliers_values: None,
+            head_bytes: 0,
+            total_bytes: 0,
+            prefix: None,
+        };
+        for name in names {
+            let info = shard.info(name).unwrap();
+            ngram.total_bytes = ngram.total_bytes.saturating_add(info.nbytes());
+            let leaf = name.rsplit('.').next().unwrap_or(name);
+            if name.ends_with(".trellis") && self.store.is_ngram_tensor(name) {
+                if info.dtype != Dtype::I16 && info.dtype != Dtype::U16 {
+                    bail!("{name}: ngram trellis shard must be I16/U16, got {:?}", info.dtype);
+                }
+                if info.shape.len() != 2 {
+                    bail!("{name}: ngram trellis shard must be 2-D [rows, packed_words], got {:?}", info.shape);
+                }
+                let (rows, words) = (info.shape[0], info.shape[1]);
+                if let Some(prev) = ngram.row_words {
+                    if prev != words {
+                        bail!("{name}: ngram row_words {words} != previous shard row_words {prev}");
+                    }
+                } else {
+                    ngram.row_words = Some(words);
+                }
+                if ngram.prefix.is_none() { ngram.prefix = ngram_shard_prefix(name); }
+                ngram.rows = ngram.rows.checked_add(rows)
+                    .ok_or_else(|| anyhow::anyhow!("{name}: ngram row count overflow"))?;
+                ngram.table_bytes = ngram.table_bytes.saturating_add(info.nbytes());
+                ngram.shards.push(NgramShardInfo {
+                    name: name.to_string(),
+                    rows,
+                    row_words: words,
+                    dtype: info.dtype.clone(),
+                    nbytes: info.nbytes(),
+                });
+            } else if leaf == "head_bias" {
+                ngram.head_bias = Some(ngram_tensor_info(info));
+                ngram.head_bytes = ngram.head_bytes.saturating_add(info.nbytes());
+            } else if leaf == "head_offsets" {
+                ngram.head_offsets_values = Some(self.store.read_i64(name)?);
+                ngram.head_offsets = Some(ngram_tensor_info(info));
+                ngram.head_bytes = ngram.head_bytes.saturating_add(info.nbytes());
+            } else if leaf == "head_vocab_sizes" {
+                ngram.head_vocab_sizes_values = Some(self.store.read_i64(name)?);
+                ngram.head_vocab_sizes = Some(ngram_tensor_info(info));
+                ngram.head_bytes = ngram.head_bytes.saturating_add(info.nbytes());
+            } else if leaf == "layer_multipliers" {
+                ngram.layer_multipliers_values = Some(self.store.read_i64(name)?);
+                ngram.layer_multipliers = Some(ngram_tensor_info(info));
+                ngram.head_bytes = ngram.head_bytes.saturating_add(info.nbytes());
+            }
+        }
+        Ok(Some(ngram))
     }
 
     /// Build a ragged per-expert table strictly from the actual per-expert trellis headers (shapes, rates,
@@ -703,8 +891,16 @@ impl Exl3Model {
         let metadata_bytes = std::fs::metadata(self.manifest.source_path.as_deref().unwrap_or(&self.root))
             .map(|m| m.len() as usize).unwrap_or(0);
         let ragged_bytes = self.manifest.ragged_experts.as_ref().map_or(0, |r| r.len() * 16);
-        let ple_bytes = self.ple_table().ok().flatten().map_or(0, |p| p.nbytes);
-        let host_aux_bytes = metadata_bytes.saturating_add(ragged_bytes).saturating_add(ple_bytes);
+        // Offloaded n-gram/PLE sidecar tables are host-resident auxiliary memory, as is a standalone PLE tensor.
+        let ngram_path = self.store.sidecars().ngram_embedding.as_deref();
+        let ngram_bytes = ngram_path.map_or(0, |p| self.store.shard_file_bytes(p));
+        let ple_bytes = self.ple_table().ok().flatten()
+            .filter(|p| ngram_path != self.store.shard_path(&p.name))
+            .map_or(0, |p| p.nbytes);
+        let host_aux_bytes = metadata_bytes
+            .saturating_add(ragged_bytes)
+            .saturating_add(ngram_bytes)
+            .saturating_add(ple_bytes);
         let host_weights_bytes = mgr.host_bytes();
         let device_weights_bytes = mgr.device_bytes();
         let host_workspace_bytes = opts.host_workspace_bytes;
@@ -1113,6 +1309,110 @@ mod tests {
         assert!(report.host_aux_bytes >= ple.nbytes);
         let _ = TensorStore::open(&dir).unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn write_safetensors_meta(
+        path: &Path,
+        metadata: serde_json::Value,
+        tensors: &[(&str, Dtype, Vec<usize>, Vec<u8>)],
+    ) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        header.insert("__metadata__".to_string(), metadata);
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            let dtype_s = match dtype {
+                Dtype::F32 => "F32", Dtype::F16 => "F16", Dtype::BF16 => "BF16", Dtype::F64 => "F64",
+                Dtype::I16 => "I16", Dtype::U16 => "U16", Dtype::I32 => "I32", Dtype::U32 => "U32",
+                Dtype::I64 => "I64", Dtype::U64 => "U64", Dtype::I8 => "I8", Dtype::U8 => "U8",
+                Dtype::Bool => "BOOL", Dtype::Other(s) => s.as_str(),
+            };
+            header.insert(name.to_string(), serde_json::json!({
+                "dtype": dtype_s, "shape": shape, "data_offsets": [start, end]
+            }));
+        }
+        let header = serde_json::to_vec(&serde_json::Value::Object(header)).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    #[test]
+    fn ngram_sidecar_is_excluded_from_linears_parsed_and_counted_in_host_aux() {
+        let dir = temp_dir("ngram");
+        write_manifest(&dir, "mul1", None);
+        let linear_key = "model.layers.0.self_attn.q_proj";
+        synthetic_linear(&dir, linear_key, KRate::new(4, false).unwrap(), Codebook::Mul1);
+
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let shard_bytes = vec![0u8; 3 * 65 * 2];
+        let bias_bytes = vec![0u8; 16 * 128 * 2];
+        let i64_bytes = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let names = [
+            (format!("{prefix}.shard_0.trellis"), Dtype::I16, vec![3usize, 65], shard_bytes.clone()),
+            (format!("{prefix}.shard_1.trellis"), Dtype::I16, vec![3usize, 65], shard_bytes.clone()),
+            (format!("{prefix}.head_bias"), Dtype::F16, vec![16usize, 128], bias_bytes.clone()),
+            (format!("{prefix}.head_offsets"), Dtype::I64, vec![16usize], i64_bytes(&(0..16).map(|i| i * 10).collect::<Vec<_>>())),
+            (format!("{prefix}.head_vocab_sizes"), Dtype::I64, vec![16usize], i64_bytes(&(0..16).map(|i| 100 + i).collect::<Vec<_>>())),
+            (format!("{prefix}.layer_multipliers"), Dtype::I64, vec![3usize], i64_bytes(&[7, 8, 9])),
+        ];
+        let refs: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = names.iter()
+            .map(|(n, d, s, b)| (n.as_str(), d.clone(), s.clone(), b.clone())).collect();
+        write_safetensors_meta(
+            &dir.join(crate::exl3::safetensors::SIDECAR_NGRAM),
+            serde_json::json!({
+                "format": "exl3_ngram_trellis",
+                "version": "1",
+                "K": "8",
+                "codebook": "mul1",
+                "row_dim": "128",
+                "rows": "6",
+                "shard_rows": "3",
+            }),
+            &refs,
+        );
+
+        let model = Exl3Model::open(&dir).unwrap();
+        // Ngram `.trellis` shards have no suh/svh and must not be treated as linear modules.
+        assert_eq!(model.linear_keys, vec![linear_key.to_string()]);
+        let n = model.ngram_embedding().unwrap().expect("ngram embedding");
+        assert_eq!(n.format.as_deref(), Some("exl3_ngram_trellis"));
+        assert_eq!(n.k_rate, Some(KRate::new(8, false).unwrap()));
+        assert_eq!(n.codebook, Some(Codebook::Mul1));
+        assert_eq!(n.row_dim, Some(128));
+        assert_eq!(n.declared_rows, Some(6));
+        assert_eq!(n.shard_rows, Some(3));
+        assert_eq!(n.rows, 6);
+        assert_eq!(n.row_words, Some(65));
+        assert_eq!(n.shards.len(), 2);
+        assert_eq!(n.table_bytes, 2 * 3 * 65 * 2);
+        assert_eq!(n.head_bias.as_ref().unwrap().shape, vec![16, 128]);
+        assert_eq!(n.head_offsets_values.as_ref().unwrap().len(), 16);
+        assert_eq!(n.head_vocab_sizes_values.as_ref().unwrap()[1], 101);
+        assert_eq!(n.layer_multipliers_values.as_deref(), Some(&[7i64, 8, 9][..]));
+        assert_eq!(n.head_bytes, 16 * 128 * 2 + 16 * 8 + 16 * 8 + 3 * 8);
+        assert_eq!(n.total_bytes, n.table_bytes + n.head_bytes);
+        assert_eq!(n.prefix.as_deref(), Some(prefix));
+        // The offloaded sidecar table is counted honestly in host aux memory.
+        let (_, report) = model.plan_residency(&OpenOptions::default()).unwrap();
+        assert!(report.host_aux_bytes >= n.total_bytes, "aux {} < ngram {}", report.host_aux_bytes, n.total_bytes);
+        assert!(report.host_aux_bytes >= n.total_bytes + 64);
+        // A ngram sidecar without ngram metadata/table (e.g. standalone padded PLE) is not reported as ngram.
+        let plain = temp_dir("ngramplain");
+        write_manifest(&plain, "mul1", None);
+        synthetic_linear(&plain, linear_key, KRate::new(4, false).unwrap(), Codebook::Mul1);
+        write_safetensors_mode(&plain.join(crate::exl3::safetensors::SIDECAR_NGRAM), &[
+            (PLE_TENSOR, Dtype::BF16, vec![2usize, 2], vec![0u8; 8]),
+        ]);
+        let plain_model = Exl3Model::open(&plain).unwrap();
+        assert!(plain_model.ngram_embedding().unwrap().is_none());
+        assert!(plain_model.ple_table().unwrap().is_some());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&plain).ok();
     }
 
     #[test]

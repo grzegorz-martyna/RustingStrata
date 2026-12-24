@@ -22,7 +22,10 @@ pub use codebook::{Codebook, decode, lut};
 pub use format::{
     ExpertEntry, Exl3Manifest, KRate, ManifestError, RAGGED_MANIFEST_KEYS, RaggedExperts, TensorDescriptor,
 };
-pub use runtime::{Exl3Linear, Exl3Model, MemoryReport, PLE_TENSOR, Placement, PleTable, ResidencyManager};
+pub use runtime::{
+    Exl3Linear, Exl3Model, MemoryReport, NgramEmbedding, NgramShardInfo, NgramTensorInfo, PLE_TENSOR,
+    Placement, PleTable, ResidencyManager,
+};
 pub use safetensors::{
     Dtype, SIDECAR_MTP, SIDECAR_NGRAM, SIDECAR_VISION, SafeTensors, Sidecars, TensorInfo, TensorStore,
 };

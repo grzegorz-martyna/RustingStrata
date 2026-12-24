@@ -233,6 +233,15 @@ impl SafeTensors {
     pub fn read_u16(&self, name: &str) -> Result<Vec<u16>> {
         Ok(self.read_i16(name)?.into_iter().map(|v| v as u16).collect())
     }
+
+    pub fn read_i64(&self, name: &str) -> Result<Vec<i64>> {
+        let info = self.info(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        match info.dtype {
+            Dtype::I64 => Ok(self.bytes_of(info).chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()),
+            Dtype::U64 => Ok(self.bytes_of(info).chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap()) as i64).collect()),
+            ref other => bail!("{name}: expected I64, got {other:?}"),
+        }
+    }
 }
 
 /// Multi-shard safetensors set indexed by tensor name.
@@ -328,6 +337,36 @@ impl TensorStore {
         p.file_name().is_some_and(|n| n == SIDECAR_MTP || n == SIDECAR_VISION || n == SIDECAR_NGRAM)
     }
 
+    /// Safetensors `__metadata__` of the shard holding `name`, if present.
+    pub fn shard_metadata_for(&self, name: &str) -> Option<&HashMap<String, String>> {
+        let (si, _) = self.index.get(name)?;
+        Some(self.shards[*si].metadata())
+    }
+
+    /// Whether `name` is an EXL3-KFC n-gram/PLE shard tensor (e.g. `...ngram_embedding.shard_N.trellis`)
+    /// rather than an EXL3 linear module. Such sidecar tables carry `format=exl3_ngram_trellis` metadata and
+    /// have no per-module `suh`/`svh`/markers, so they must be excluded from linear module discovery.
+    pub fn is_ngram_tensor(&self, name: &str) -> bool {
+        let Some((si, _)) = self.index.get(name) else { return false };
+        let shard = &self.shards[*si];
+        let is_ngram_file = shard.path().file_name().is_some_and(|n| n == SIDECAR_NGRAM);
+        let is_ngram_format = shard.metadata().get("format").is_some_and(|f| f == "exl3_ngram_trellis");
+        if !name.ends_with(".trellis") { return false; }
+        if is_ngram_format { return true; }
+        if !is_ngram_file { return false; }
+        // Metadata-less fallback: a `.trellis` in the ngram sidecar without suh/su is a table shard.
+        let key = name.trim_end_matches(".trellis");
+        !(self.contains(&format!("{key}.suh")) || self.contains(&format!("{key}.su")))
+    }
+
+    /// Sum of tensor payload bytes in one safetensors shard file (e.g. an offloaded sidecar table).
+    pub fn shard_file_bytes(&self, path: &Path) -> usize {
+        self.index.values()
+            .filter(|(si, _)| self.shards[*si].path() == path)
+            .map(|(_, info)| info.nbytes())
+            .sum()
+    }
+
     pub fn contains(&self, name: &str) -> bool { self.index.contains_key(name) }
 
     pub fn info(&self, name: &str) -> Option<&TensorInfo> { self.index.get(name).map(|(_, i)| i) }
@@ -352,6 +391,17 @@ impl TensorStore {
 
     pub fn read_u16(&self, name: &str) -> Result<Vec<u16>> {
         Ok(self.read_i16(name)?.into_iter().map(|v| v as u16).collect())
+    }
+
+    pub fn read_i64(&self, name: &str) -> Result<Vec<i64>> {
+        let (si, info) = self.index.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        match info.dtype {
+            Dtype::I64 => Ok(self.shards[*si].bytes_of(info).chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect()),
+            Dtype::U64 => Ok(self.shards[*si].bytes_of(info).chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()) as i64).collect()),
+            ref other => bail!("{name}: expected I64, got {other:?}"),
+        }
     }
 
     pub fn names(&self) -> Vec<&str> {

@@ -269,10 +269,18 @@ pub struct Exl3Manifest {
     pub version: Option<String>,
     pub bits: Option<f64>,
     pub head_bits: Option<u32>,
+    pub mtp_bits: Option<f64>,
+    pub ngram_bits: Option<f64>,
+    pub out_scales: Option<Value>,
+    pub recipe: Option<String>,
+    /// Global expert bitrate histogram (`{"2.0": 8050, "2.5": 8147, ...}`) when declared.
+    pub expert_k_histogram: Option<Vec<(f64, u64)>>,
     pub codebook: Option<Codebook>,
     pub tensor_storage: BTreeMap<String, TensorDescriptor>,
     pub ragged_experts: Option<RaggedExperts>,
-    /// True when the checkpoint declares EXL3_MIX (per-expert mixed integer/half-bit rates inside a layer).
+    /// True when the checkpoint uses EXL3_MIX per-expert mixed integer/half-bit rates inside a layer
+    /// (declared via metadata, a ragged JSON table, an expert bitrate histogram, or heterogeneous
+    /// per-expert `bits_per_weight` records in `tensor_storage`).
     pub exl3_mix: bool,
 }
 
@@ -310,8 +318,9 @@ impl Exl3Manifest {
     /// metadata is present.
     pub fn from_safetensors_metadata(store: &TensorStore, source_path: Option<PathBuf>) -> Result<Option<Self>> {
         let mut obj = serde_json::Map::new();
-        const KNOWN_KEYS: [&str; 15] = [
-            "quant_method", "version", "bits", "head_bits", "codebook", "tensor_storage",
+        const KNOWN_KEYS: [&str; 20] = [
+            "quant_method", "version", "bits", "head_bits", "mtp_bits", "ngram_bits", "out_scales",
+            "recipe", "expert_k_histogram", "codebook", "tensor_storage",
             "EXL3_MIX", "exl3_mix", "exl3_kfc", "kfc", "ragged_experts", "quant_format",
             "format", "method", "exl3",
         ];
@@ -359,6 +368,11 @@ impl Exl3Manifest {
         let version = obj.get("version").and_then(Value::as_str).map(str::to_string);
         let bits = obj.get("bits").and_then(Value::as_f64);
         let head_bits = obj.get("head_bits").and_then(Value::as_u64).map(|v| v as u32);
+        let mtp_bits = obj.get("mtp_bits").and_then(Value::as_f64);
+        let ngram_bits = obj.get("ngram_bits").and_then(Value::as_f64);
+        let out_scales = obj.get("out_scales").cloned();
+        let recipe = obj.get("recipe").and_then(Value::as_str).map(str::to_string);
+        let expert_k_histogram = parse_expert_k_histogram(obj)?;
         let codebook = match obj.get("codebook").and_then(Value::as_str) {
             Some(name) => Some(Codebook::parse(name).ok_or_else(|| anyhow::anyhow!("unknown EXL3 codebook {name}"))?),
             None => None,
@@ -395,13 +409,16 @@ impl Exl3Manifest {
             }
         }
         let ragged_experts = extract_ragged(obj)?;
-        let exl3_mix = detect_exl3_mix(obj, ragged_experts.as_ref());
+        let exl3_mix = detect_exl3_mix(obj, ragged_experts.as_ref(), &tensor_storage, expert_k_histogram.as_deref());
         Ok(Self {
-            raw, source_path, version, bits, head_bits, codebook, tensor_storage, ragged_experts, exl3_mix,
+            raw, source_path, version, bits, head_bits, mtp_bits, ngram_bits, out_scales, recipe,
+            expert_k_histogram, codebook, tensor_storage, ragged_experts, exl3_mix,
         })
     }
 
     /// Validate a module's recorded shape/marker metadata against what was found in safetensors.
+    /// Real EXL3-KFC manifests key `stored_tensors` by full tensor name (`<module>.trellis`), while shorter
+    /// manifests use bare suffixes (`trellis`); both layouts are accepted.
     pub fn check_module(&self, key: &str, trellis_shape: &[usize], cb: Codebook, rate: KRate) -> Result<()> {
         if let Some(desc) = self.tensor_storage.get(key) {
             let bw = rate.as_f32() as f64;
@@ -417,7 +434,7 @@ impl Exl3Manifest {
             if desc.mcg_multiplier.is_some_and(|m| m != 0) && cb != Codebook::Mcg {
                 bail!("manifest tensor_storage[{key}] records an mcg marker but safetensors selects {}", cb.name());
             }
-            if let Some(stored) = desc.stored_tensors.get("trellis") {
+            if let Some(stored) = stored_tensor_shape(desc, key, "trellis") {
                 if !stored.is_empty() && stored.as_slice() != trellis_shape {
                     bail!("manifest tensor_storage[{key}] trellis shape {stored:?} != safetensors {trellis_shape:?}");
                 }
@@ -425,12 +442,60 @@ impl Exl3Manifest {
         }
         Ok(())
     }
+
+    /// Validate recorded `stored_tensors` shapes for `suh`/`svh`/`bias` against the header-derived k/n dimensions.
+    pub fn check_module_scales(&self, key: &str, k: usize, n: usize, has_bias: bool) -> Result<()> {
+        let Some(desc) = self.tensor_storage.get(key) else { return Ok(()) };
+        if let Some(shape) = stored_tensor_shape(desc, key, "suh") {
+            if !shape.is_empty() && shape.as_slice() != [k] {
+                bail!("manifest tensor_storage[{key}] suh shape {shape:?} != [{k}]");
+            }
+        }
+        if let Some(shape) = stored_tensor_shape(desc, key, "svh") {
+            if !shape.is_empty() && shape.as_slice() != [n] {
+                bail!("manifest tensor_storage[{key}] svh shape {shape:?} != [{n}]");
+            }
+        }
+        if has_bias {
+            if let Some(shape) = stored_tensor_shape(desc, key, "bias") {
+                if !shape.is_empty() && shape.as_slice() != [n] {
+                    bail!("manifest tensor_storage[{key}] bias shape {shape:?} != [{n}]");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Look up a stored tensor shape by full EXL3 tensor name (`<key>.<suffix>`) or bare suffix.
+fn stored_tensor_shape<'a>(desc: &'a TensorDescriptor, key: &str, suffix: &str) -> Option<&'a Vec<usize>> {
+    let full = format!("{key}.{suffix}");
+    desc.stored_tensors.get(&full).or_else(|| desc.stored_tensors.get(suffix))
+}
+
+fn parse_expert_k_histogram(obj: &serde_json::Map<String, Value>) -> Result<Option<Vec<(f64, u64)>>> {
+    let Some(v) = obj.get("expert_k_histogram") else { return Ok(None) };
+    if v.is_null() { return Ok(None); }
+    let map = v.as_object().ok_or_else(|| anyhow::anyhow!("expert_k_histogram must be an object"))?;
+    let mut out = Vec::with_capacity(map.len());
+    for (k, count) in map {
+        let rate: f64 = k.trim().parse().with_context(|| format!("expert_k_histogram: invalid rate {k:?}"))?;
+        let n = count.as_u64().ok_or_else(|| anyhow::anyhow!("expert_k_histogram[{k}]: count must be a non-negative integer"))?;
+        out.push((rate, n));
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(Some(out))
 }
 
 /// Manifest keys that may carry an EXL3_MIX / EXL3-KFC ragged expert table (checked in priority order).
 pub const RAGGED_MANIFEST_KEYS: [&str; 5] = ["EXL3_MIX", "exl3_mix", "exl3_kfc", "kfc", "ragged_experts"];
 
-fn detect_exl3_mix(obj: &serde_json::Map<String, Value>, ragged: Option<&RaggedExperts>) -> bool {
+fn detect_exl3_mix(
+    obj: &serde_json::Map<String, Value>,
+    ragged: Option<&RaggedExperts>,
+    tensor_storage: &BTreeMap<String, TensorDescriptor>,
+    histogram: Option<&[(f64, u64)]>,
+) -> bool {
     if ragged.is_some() { return true; }
     for key in ["EXL3_MIX", "exl3_mix"] {
         if let Some(v) = obj.get(key) {
@@ -446,7 +511,35 @@ fn detect_exl3_mix(obj: &serde_json::Map<String, Value>, ragged: Option<&RaggedE
             return true;
         }
     }
+    // Real EXL3-KFC manifests declare a global expert bitrate histogram instead of an EXL3_MIX table.
+    if histogram.is_some_and(|h| h.iter().filter(|(_, n)| *n > 0).count() > 1) {
+        return true;
+    }
+    // Heterogeneous bits_per_weight among experts of the same layer/projection implies mixed-K per-expert rates.
+    let mut group_rate: BTreeMap<String, f64> = BTreeMap::new();
+    for (key, desc) in tensor_storage {
+        let Some(bpw) = desc.bits_per_weight else { continue };
+        let Some(group) = normalize_expert_group(key) else { continue };
+        match group_rate.get(&group) {
+            Some(&prev) if (prev - bpw).abs() > 1e-6 => return true,
+            Some(_) => {}
+            None => { group_rate.insert(group, bpw); }
+        }
+    }
     false
+}
+
+/// Normalize `.experts.<idx>.` / `.experts.<idx>` to `.experts.*.` for grouping per-layer/per-projection experts.
+fn normalize_expert_group(key: &str) -> Option<String> {
+    let needle = ".experts.";
+    let pos = key.find(needle)?;
+    let rest = &key[pos + needle.len()..];
+    let end = rest.find('.').unwrap_or(rest.len());
+    if end == 0 || !rest[..end].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let proj = &rest[end..];
+    Some(format!("{}.experts.*{}", &key[..pos], proj))
 }
 
 fn extract_ragged(obj: &serde_json::Map<String, Value>) -> Result<Option<RaggedExperts>> {
@@ -641,6 +734,91 @@ mod tests {
         assert_eq!(m.bits, Some(3.0));
         assert!(!m.exl3_mix);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn real_kfc_schema_full_stored_names_metadata_and_histogram_mixed_k() {
+        let key0 = "model.language_model.layers.0.mlp.experts.0.gate_proj";
+        let key1 = "model.language_model.layers.0.mlp.experts.1.gate_proj";
+        let raw = serde_json::json!({
+            "quant_method": "exl3",
+            "version": "1.7.0",
+            "bits": 3.0,
+            "head_bits": 8,
+            "mtp_bits": 2.0,
+            "ngram_bits": 8,
+            "codebook": "mul1",
+            "out_scales": "always",
+            "recipe": "EXL3-KFC test recipe",
+            "expert_k_histogram": { "3.0": 4, "2.0": 6, "2.5": 2 },
+            "tensor_storage": {
+                key0: {
+                    "stored_tensors": {
+                        format!("{key0}.suh"): {"shape": [128]},
+                        format!("{key0}.svh"): {"shape": [128]},
+                        format!("{key0}.mul1"): {"shape": []},
+                        format!("{key0}.trellis"): {"shape": [8, 8, 32]},
+                    },
+                    "quant_format": "exl3",
+                    "bits_per_weight": 2,
+                    "mul1_multiplier": 2212286765u64,
+                },
+                key1: {
+                    "stored_tensors": {
+                        format!("{key1}.suh"): {"shape": [128]},
+                        format!("{key1}.svh"): {"shape": [128]},
+                        format!("{key1}.mul1"): {"shape": []},
+                        format!("{key1}.trellis"): {"shape": [8, 8, 40]},
+                    },
+                    "quant_format": "exl3",
+                    "bits_per_weight": 2.5,
+                    "mul1_multiplier": 2212286765u64,
+                },
+            }
+        });
+        let m = Exl3Manifest::from_value(raw, None).unwrap();
+        assert_eq!(m.version.as_deref(), Some("1.7.0"));
+        assert_eq!(m.mtp_bits, Some(2.0));
+        assert_eq!(m.ngram_bits, Some(8.0));
+        assert_eq!(m.out_scales, Some(Value::String("always".into())));
+        assert_eq!(m.recipe.as_deref(), Some("EXL3-KFC test recipe"));
+        assert_eq!(m.expert_k_histogram, Some(vec![(2.0, 6), (2.5, 2), (3.0, 4)]));
+        // No EXL3_MIX key or ragged JSON table: mixed-K is detected from the histogram and heterogeneous experts.
+        assert!(m.exl3_mix);
+        assert!(m.ragged_experts.is_none());
+
+        // Full-name stored_tensors are validated rather than silently skipped.
+        m.check_module(key0, &[8, 8, 32], Codebook::Mul1, KRate::new(2, false).unwrap()).unwrap();
+        m.check_module_scales(key0, 128, 128, false).unwrap();
+        assert!(m.check_module(key0, &[8, 8, 40], Codebook::Mul1, KRate::new(2, false).unwrap()).is_err());
+        assert!(m.check_module_scales(key0, 256, 128, false).is_err());
+        assert!(m.check_module_scales(key0, 128, 256, false).is_err());
+        assert!(m.check_module(key1, &[8, 8, 40], Codebook::Mul1, KRate::new(2, true).unwrap()).is_ok());
+
+        // Heterogeneous expert rates alone (no histogram, no EXL3_MIX marker) also flag mixed-K.
+        let raw_no_hist = serde_json::json!({
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "tensor_storage": {
+                key0: {"stored_tensors": {}, "quant_format": "exl3", "bits_per_weight": 2},
+                key1: {"stored_tensors": {}, "quant_format": "exl3", "bits_per_weight": 2.5},
+            }
+        });
+        assert!(Exl3Manifest::from_value(raw_no_hist, None).unwrap().exl3_mix);
+        // Uniform experts are not EXL3_MIX.
+        let raw_uniform = serde_json::json!({
+            "quant_method": "exl3",
+            "codebook": "mul1",
+            "expert_k_histogram": { "2.0": 8 },
+            "tensor_storage": {
+                key0: {"stored_tensors": {}, "quant_format": "exl3", "bits_per_weight": 2},
+                key1: {"stored_tensors": {}, "quant_format": "exl3", "bits_per_weight": 2},
+            }
+        });
+        assert!(!Exl3Manifest::from_value(raw_uniform, None).unwrap().exl3_mix);
+        // Malformed histogram is rejected.
+        let bad = serde_json::json!({"quant_method": "exl3", "expert_k_histogram": { "oops": 1 }});
+        assert!(Exl3Manifest::from_value(bad, None).is_err());
     }
 
     fn unique() -> u64 {

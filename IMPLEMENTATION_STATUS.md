@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated: 2026-12-24. Working tree changes are uncommitted.
+Last updated: 2026-12-24. Earlier workstreams committed/pushed (`5a1d6a9b`); real-schema EXL3-KFC changes are being committed in this pass.
 
 ## Done
 
@@ -25,6 +25,16 @@ Last updated: 2026-12-24. Working tree changes are uncommitted.
 - `.mul1`/`.mcg` markers validate integer metadata dtype (uint32/packed words accepted) instead of requiring a specific scalar layout.
 - New focused tests for BF16 decode, HF index + sidecars, EXL3_MIX declaration/header discovery, padded PLE loading, and uint32 multi-word `.mul1`.
 
+## Real EXL3-KFC checkpoint schema compatibility (2026-12-24)
+
+Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata and safetensors headers (downloaded `config.json`, `quantization_config.json`, index, four backbone headers, ngram header; sparse header-only local fixture):
+
+- `stored_tensors` full tensor names (`<module>.trellis`/`.suh`/`.svh`) are resolved and validated against headers (`check_module`, new `check_module_scales`), alongside short suffix forms. Real manifest metadata `mtp_bits`, `ngram_bits`, `out_scales`, `recipe`, `expert_k_histogram` is parsed.
+- `exl3_mix` is detected from `expert_k_histogram` with multiple rates and/or heterogeneous expert `bits_per_weight` in `tensor_storage` even without `EXL3_MIX`/ragged JSON keys (real 120/120 expert groups mixed).
+- New `NgramEmbedding` model (`Exl3Model::ngram_embedding`, `NgramShardInfo`, `NgramTensorInfo`) parses `format=exl3_ngram_trellis`, `K`, `codebook`, `row_dim`, `rows`, `shard_rows`, `shard_N.trellis` headers, head bias/offsets/vocab sizes/layer multipliers. N-gram table `.trellis` shards are excluded from linear module discovery and sidecar bytes are included in honest host aux RAM.
+- Inspect CLI human/JSON output reports `ngram` metadata and memory; tests cover full-name validation, histogram mixed-K detection, ngram exclusion/parsing/accounting and CLI reporting.
+- Sparse real-header fixture `exl3 --backend cpu --json --list` passed in ~5.6 s / 462 MiB peak RSS: 31,756 linear modules (incl. MTP), 34,974,728,192 params, 12.93 GB trellis, 123 ragged tables / 31,488 entries, mixed rates `[2, 2.5, 3, 3.5, 4, 5]` (actual 11.43 GB vs padded 17.25 GB), ngram 128 shards / 160,003,584 rows / 20.80 GB, host aux 20.84 GB, total RAM 34.10 GB. CPU smoke on a real-schema mixed-K expert module passed (zero-filled sparse payload; mechanical check only).
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -36,17 +46,17 @@ Last updated: 2026-12-24. Working tree changes are uncommitted.
 - `cargo test --bin rustingstrata bench_tests` -> 8 passed.
 - `cargo test --test bench_script` -> 3 passed.
 - Spec reconciliation: `cargo check --all-targets` passes; `exl3::safetensors` 2 passed, `exl3::format` 5 passed, `exl3::runtime` 6 passed, CLI parser test passed.
+- Real-schema pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 36 passed (includes new format/runtime/CLI ngram tests); real sparse-header fixture inspect + CPU smoke passed as above.
 
 ## Remaining tasks / validation
 
 1. Run the full unfiltered test suites if desired (`cargo test --lib --profile dev`, full `cargo test`): targeted suites above pass; `exl3::cli::tests::inspect_reports_honest_memory_ragged_and_cpu_smoke` is slow (~4 min in debug, investigate why if CI time matters).
-2. Remaining EXL3 spec edge: the exact real EXL3-KFC config schema for `EXL3_MIX` beyond marker/table forms and bundled sidecar quantization details remains unverified without a sample checkpoint.
-2. Real hardware/checkpoint validation (blocked here: no CUDA runtime/GPU and no EXL3-KFC sample checkpoint):
+2. Real hardware/payload validation (blocked here: no CUDA runtime/GPU and no full checkpoint weights):
    - Compile/execute `exl3_kernels.cu` via NVRTC and run `rustingstrata exl3 --smoke` CUDA vs CPU parity on a real checkpoint.
-   - Validate manifest parser against the exact `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` schema and a mixed-K/half-bit layer.
+   - Run CPU numeric parity/smoke against real payload weights and validate ngram table lookup numerics (only real headers/metadata were available; local fixture payloads are zero-filled).
    - Run `rs-bench`/`bench` and `kl --ref` against real models; update numbers/docs if needed.
 3. Engine integration follow-ups (not wired into live inference yet):
    - Live GGUF-only loader/engine still uses existing KV cache and GGUF weights; KVarN `TilePool` and EXL3 `Exl3Linear`/`Exl3Backend` are library/CLI seams. Wiring KVarN into `gpu_model` KV allocation/attention and EXL3 into model weight loading remains a larger follow-up.
    - Expose `rs-bench` as a separate Cargo binary if tooling requires that exact name (currently `rustingstrata bench`; AGENTS examples mention `rs-bench`/`--kl-div`, actual CLI uses `rustingstrata bench` and `rustingstrata kl`/`kl-div`).
 4. Docs check for any stale references (`docs/HOSTING.md` updated; old benchmark docs keep historical commands).
-5. Commit changes in focused conventional commits when requested; no commits made yet.
+5. Commit changes in focused conventional commits (earlier `876b1e37`, `5a1d6a9b` pushed; real-schema commit follows this pass).

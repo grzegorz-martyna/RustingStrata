@@ -11,7 +11,7 @@ use crate::exl3::backend::{
 use crate::exl3::codebook::{Codebook, LUT_BYTES};
 use crate::exl3::format::{Exl3Manifest, RAGGED_MANIFEST_KEYS, RaggedExperts, ragged_experts_for_layer};
 use crate::exl3::runtime::{
-    Exl3Linear, Exl3Model, MemoryReport, OpenOptions, PleTable, Placement, inspect_linear,
+    Exl3Linear, Exl3Model, MemoryReport, NgramEmbedding, OpenOptions, PleTable, Placement, inspect_linear,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -145,6 +145,8 @@ pub struct InspectReport {
     pub sidecars: Vec<(String, String)>,
     /// Header-authoritative metadata for `per_layer_token_embd.weight` when present (may be padded vs config).
     pub ple: Option<PleTable>,
+    /// EXL3-KFC offloaded n-gram/PLE sidecar metadata when present (`format=exl3_ngram_trellis`).
+    pub ngram: Option<NgramEmbedding>,
     pub memory: MemoryReport,
     pub summary: String,
     pub smoke: Vec<SmokeReport>,
@@ -347,6 +349,7 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         .map(|(role, path)| (role.to_string(), path.display().to_string()))
         .collect();
     let ple = model.ple_table()?;
+    let ngram = model.ngram_embedding()?;
     Ok(InspectReport {
         model: model.root.display().to_string(),
         backend: opts.backend.name().to_string(),
@@ -362,6 +365,7 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         ragged,
         sidecars,
         ple,
+        ngram,
         summary: memory.summary(),
         memory,
         smoke: Vec::new(),
@@ -595,6 +599,28 @@ fn write_human(report: &InspectReport, opts: &InspectOptions, out: &mut dyn Writ
             p.shape, p.nbytes, p.declared_shape, p.padded_beyond_config,
         )?;
     }
+    if let Some(n) = &report.ngram {
+        let rows_note = match n.declared_rows {
+            Some(d) if d != n.rows => format!("{d} (header sum {})", n.rows),
+            Some(_) => format!("{}", n.rows),
+            None => format!("{} (no metadata)", n.rows),
+        };
+        let format = n.format.as_deref().unwrap_or("unknown");
+        let k_bits = n.k_rate.map_or_else(|| "unknown".to_string(), |r| format!("{}", r.as_f32()));
+        let codebook = n.codebook.map_or("unknown", |c| c.name());
+        let row_dim = n.row_dim.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        let row_words = n.row_words.map_or_else(|| "unknown".to_string(), |v| v.to_string());
+        writeln!(
+            out,
+            "ngram embedding: format={format} K={k_bits} codebook={codebook} row_dim={row_dim} row_words={row_words} rows={rows_note} shards={} table={:.2} MiB head={} B total={:.2} MiB",
+            n.shards.len(), mib(n.table_bytes), n.head_bytes, mib(n.total_bytes),
+        )?;
+        let bias = n.head_bias.as_ref().map_or("none".to_string(), |t| format!("{:?}{:?}", t.dtype, t.shape));
+        let offsets = n.head_offsets_values.as_deref().map_or("none".to_string(), |v| format!("{} entries", v.len()));
+        let vocab = n.head_vocab_sizes_values.as_deref().map_or("none".to_string(), |v| format!("{} entries", v.len()));
+        let mult = n.layer_multipliers_values.as_deref().map_or("none".to_string(), |v| format!("{v:?}"));
+        writeln!(out, "  head_bias={bias} head_offsets={offsets} head_vocab_sizes={vocab} layer_multipliers={mult}")?;
+    }
     if opts.list && !opts.json {
         for m in &report.modules { writeln!(out, "{}", m.key)?; }
     } else {
@@ -701,6 +727,38 @@ fn report_json(r: &InspectReport) -> Value {
             "declared_shape": p.declared_shape,
             "padded_beyond_config": p.padded_beyond_config,
         })),
+        "ngram": r.ngram.as_ref().map(|n| json!({
+            "path": n.path.display().to_string(),
+            "format": n.format,
+            "version": n.version,
+            "k_bits": n.k_rate.map(|r| r.as_f32()),
+            "codebook": n.codebook.map(|c| c.name()),
+            "row_dim": n.row_dim,
+            "declared_rows": n.declared_rows,
+            "shard_rows": n.shard_rows,
+            "rows": n.rows,
+            "row_words": n.row_words,
+            "shards": n.shards.len(),
+            "table_bytes": n.table_bytes,
+            "head_bytes": n.head_bytes,
+            "total_bytes": n.total_bytes,
+            "prefix": n.prefix,
+            "head_bias": n.head_bias.as_ref().map(|t| json!({
+                "name": t.name, "dtype": format!("{:?}", t.dtype), "shape": t.shape, "nbytes": t.nbytes,
+            })),
+            "head_offsets": n.head_offsets.as_ref().map(|t| json!({
+                "name": t.name, "dtype": format!("{:?}", t.dtype), "shape": t.shape, "nbytes": t.nbytes,
+            })),
+            "head_vocab_sizes": n.head_vocab_sizes.as_ref().map(|t| json!({
+                "name": t.name, "dtype": format!("{:?}", t.dtype), "shape": t.shape, "nbytes": t.nbytes,
+            })),
+            "layer_multipliers": n.layer_multipliers.as_ref().map(|t| json!({
+                "name": t.name, "dtype": format!("{:?}", t.dtype), "shape": t.shape, "nbytes": t.nbytes,
+            })),
+            "head_offsets_values": n.head_offsets_values,
+            "head_vocab_sizes_values": n.head_vocab_sizes_values,
+            "layer_multipliers_values": n.layer_multipliers_values,
+        })),
         "memory": memory_json(&r.memory),
         "summary": r.summary,
         "smoke": r.smoke.iter().map(|s| json!({
@@ -745,6 +803,35 @@ mod tests {
             let dtype_s = match dtype {
                 Dtype::F32 => "F32", Dtype::F16 => "F16", Dtype::I16 => "I16", Dtype::U16 => "U16",
                 Dtype::I32 => "I32", _ => panic!("test writes only F32/F16/I16/I32"),
+            };
+            header.insert(name.to_string(), json!({
+                "dtype": dtype_s, "shape": shape, "data_offsets": [start, end]
+            }));
+        }
+        let header = serde_json::to_vec(&Value::Object(header)).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&header).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    fn write_safetensors_meta(
+        path: &Path,
+        metadata: Value,
+        tensors: &[(&str, Dtype, Vec<usize>, Vec<u8>)],
+    ) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        header.insert("__metadata__".to_string(), metadata);
+        let mut data = Vec::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            let end = data.len();
+            let dtype_s = match dtype {
+                Dtype::F32 => "F32", Dtype::F16 => "F16", Dtype::BF16 => "BF16", Dtype::I16 => "I16",
+                Dtype::U16 => "U16", Dtype::I32 => "I32", Dtype::I64 => "I64", Dtype::U64 => "U64",
+                Dtype::U8 => "U8", Dtype::I8 => "I8", _ => panic!("unsupported test dtype"),
             };
             header.insert(name.to_string(), json!({
                 "dtype": dtype_s, "shape": shape, "data_offsets": [start, end]
@@ -952,6 +1039,57 @@ mod tests {
             let err = execute(&cli, &mut Vec::new()).unwrap_err().to_string();
             assert!(err.contains("CUDA unavailable"), "{err}");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inspect_reports_ngram_sidecar_metadata_and_memory() {
+        let dir = temp_dir("ngram-report");
+        write_manifest(&dir, None);
+        add_linear(&dir, "model.layers.0.self_attn.q_proj", KRate::new(4, false).unwrap(), Codebook::Mul1);
+        let prefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
+        let i64_bytes = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+            (format!("{prefix}.shard_0.trellis"), Dtype::I16, vec![2, 65], vec![0u8; 2 * 65 * 2]),
+            (format!("{prefix}.head_bias"), Dtype::F16, vec![16, 128], vec![0u8; 16 * 128 * 2]),
+            (format!("{prefix}.head_offsets"), Dtype::I64, vec![16], i64_bytes(&[0; 16])),
+            (format!("{prefix}.head_vocab_sizes"), Dtype::I64, vec![16], i64_bytes(&[0; 16])),
+            (format!("{prefix}.layer_multipliers"), Dtype::I64, vec![3], i64_bytes(&[1, 2, 3])),
+        ];
+        let refs: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = owned.iter()
+            .map(|(n, d, s, b)| (n.as_str(), d.clone(), s.clone(), b.clone())).collect();
+        write_safetensors_meta(
+            &dir.join(crate::exl3::safetensors::SIDECAR_NGRAM),
+            json!({
+                "format": "exl3_ngram_trellis", "version": "1", "K": "8", "codebook": "mul1",
+                "row_dim": "128", "rows": "2", "shard_rows": "2"
+            }),
+            &refs,
+        );
+        let opts = InspectOptions { backend: Exl3BackendKind::Cpu, json: true, ..InspectOptions::default() };
+        let report = inspect(&dir, &opts).unwrap();
+        assert_eq!(report.modules.len(), 1);
+        let n = report.ngram.as_ref().expect("ngram metadata");
+        assert_eq!(n.rows, 2);
+        assert_eq!(n.row_words, Some(65));
+        assert_eq!(n.shards.len(), 1);
+        assert_eq!(n.k_rate, Some(KRate::new(8, false).unwrap()));
+        assert!(report.memory.host_aux_bytes >= n.total_bytes);
+        let json = report_json(&report);
+        assert_eq!(json["ngram"]["shards"], 1);
+        assert_eq!(json["ngram"]["rows"], 2);
+        assert_eq!(json["ngram"]["row_dim"], 128);
+        assert_eq!(json["ngram"]["k_bits"], 8.0);
+        assert_eq!(json["ngram"]["layer_multipliers_values"], json!([1, 2, 3]));
+        let cli = CliOptions {
+            model: dir.clone(),
+            inspect: InspectOptions { backend: Exl3BackendKind::Cpu, ..InspectOptions::default() },
+        };
+        let mut out = Vec::new();
+        execute(&cli, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("ngram embedding:"), "{text}");
+        assert!(text.contains("shards=1"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

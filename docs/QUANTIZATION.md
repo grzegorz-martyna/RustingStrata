@@ -5,7 +5,7 @@ Two subsystems are implemented as library modules with tests and explicit seams:
 | Subsystem | Source | Status |
 |---|---|---|
 | KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. The live `serve` cache still selects legacy cache formats with `--kv`/`--k`/`--v`. |
-| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI. The live GGUF engine loader remains GGUF-only; no EXL3-KFC checkpoint was available for end-to-end validation. |
+| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI. Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` layout. The live GGUF engine loader remains GGUF-only. |
 
 ## KVarN
 
@@ -38,17 +38,19 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 | Feature | Details |
 |---|---|
 | Container | HF sharded directory: `config.json` (`quantization_config`), `model.safetensors.index.json` (`weight_map`), `model-0000X-of-0000N.safetensors`; `quantization_config.json` and safetensors `__metadata__` fallback also accepted |
+| KFC manifest | Real `quantization_config.json` `tensor_storage` entries are keyed by full module name and `stored_tensors` by full tensor name (`<module>.trellis`/`.suh`/`.svh`); both full and short suffix forms are validated against headers (`bits_per_weight`, marker multipliers, trellis/suh/svh shapes). Metadata `mtp_bits`, `ngram_bits`, `out_scales`, `recipe` and `expert_k_histogram` are parsed |
 | Aux dtypes | `suh`/`svh`/`bias` accept F16, BF16 and F32; marker tensors (`.mul1`/`.mcg`) accept integer metadata including uint32/packed words |
 | Sidecars | Standardized EXL3-KFC files discovered beside shards even when omitted from the index: `model-mtp-exl3.safetensors` (MTP), `model-vision-exl3.safetensors` (vision), `ngram_embedding.safetensors` (n-gram/PLE); exposed via `TensorStore::sidecars()` / `Exl3Model::sidecars()` and inspect output |
+| N-gram sidecar | `format=exl3_ngram_trellis` files (`K`, `codebook`, `row_dim`, `rows`, `shard_rows`, `shard_N.trellis`, `head_bias`, `head_offsets`, `head_vocab_sizes`, `layer_multipliers`) are parsed by `Exl3Model::ngram_embedding()`; table shards are excluded from linear-module discovery and their actual header/byte totals are reported in inspect output and counted as host aux RAM |
 | Padded PLE | `per_layer_token_embd.weight` shape is always read from the safetensors header, never allocated from `config.json`; `Exl3Model::ple_table()` reports actual vs declared shape and padding |
 | Rates | All `K = 1..8` bits; half-bit `K + 0.5` (`1.5/2.5/3.5`) via `k_rate = 2*K` in ragged tables or JSON objects |
 | Codebooks | `3inst`, `mcg`, `mul1`, bit-exact procedural decode/LUT; half-bit requires `mul1` |
 | Trellis | Tail-biting ring codec, all rates, tensor-core permutation, `H_128`, reconstruction, fused CPU forward |
-| EXL3_MIX MoE | `EXL3_MIX`/`exl3_mix`/`exl3_kfc` declarations accepted; explicit `[expert_ptr, k_rate, codebook_id, shape_stride]` tables validated against headers, and mixed-K/half-bit tables are derived directly from each expert's own trellis shape/markers when no JSON table exists (`header_ragged_experts`); payload offsets use each expert's own `words_per_tile`; never padded to max width |
+| EXL3_MIX MoE | `EXL3_MIX`/`exl3_mix`/`exl3_kfc` declarations accepted; mixed-K is also detected from `expert_k_histogram` or heterogeneous per-expert `bits_per_weight` in `tensor_storage`. Explicit `[expert_ptr, k_rate, codebook_id, shape_stride]` tables are validated against headers, and mixed-K/half-bit tables are derived directly from each expert's own trellis shape/markers when no JSON table exists (`header_ragged_experts`); payload offsets use each expert's own `words_per_tile`; never padded to max width |
 | Residency | Host RAM vs device VRAM accounting; fixed device workspace/graph reserve subtracted before resident placement; cold modules reported as host offload |
 | CUDA seam | Dedicated NVRTC module `exl3_kernels.cu` (does not alter core kernel list): `exl3_gemv`, `exl3_gemm`, input/output Hadamard; uploads ragged metadata; CPU fallback with clear `CUDA unavailable` error |
 | CPU fallback | Bit-exact reference implementation; used for parity smoke tests |
 
 Honest memory report: `Exl3Model::plan_residency` and `rustingstrata exl3` print weights, codebook LUTs, aux tables, host workspace, device weights, device workspace, device overhead, total RAM and total/budget VRAM. Mixed-K reporting compares actual ragged bytes against max-width padded bytes.
 
-Caveat: CUDA kernel compilation/execution and real EXL3-KFC checkpoint parsing have not been exercised in this environment (no CUDA runtime/sample checkpoint); CPU paths and module tests are verified.
+Caveat: CUDA kernel execution and real-weight numeric parity are not verified here (no GPU/CUDA runtime; only real checkpoint headers/metadata were available, exercised via a sparse header-only fixture). CPU reference paths, schema/header handling, inspect/smoke mechanics and unit tests are verified.
