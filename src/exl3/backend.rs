@@ -1,0 +1,432 @@
+//! EXL3 compute seam: kernel metadata planning for mixed-K / half-bit expert tables, CPU fallback dispatch, and the
+//! backend trait implemented by the CPU reference path and the CUDA fused trellis dequant-GEMV/GEMM adapter.
+//!
+//! The ragged expert table row is `[expert_ptr, k_rate, codebook_id, shape_stride]`:
+//! - `expert_ptr` is the expert's cumulative starting tile-record index in the packed payload,
+//! - `k_rate` is `2 * K` (`3` = 1.5 bpw, `8` = 4 bpw),
+//! - `codebook_id` is `0 = 3inst`, `1 = mcg`, `2 = mul1`,
+//! - `shape_stride` is the number of `(tile_k, tile_n)` tile records for that expert (`tiles_k * tiles_n`).
+//!
+//! Payload word offsets are derived from the table in entry order: an expert's tile records have that expert's own
+//! `words_per_tile`, so mixed-K experts are never padded to the widest rate.
+
+use crate::exl3::codebook::Codebook;
+use crate::exl3::format::{KRate, RaggedExperts};
+use crate::exl3::runtime::Exl3Linear;
+use crate::exl3::trellis::{forward_cpu, TrellisView};
+use anyhow::{bail, Result};
+
+/// Validation and dispatch metadata for one EXL3 linear/expert call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelPlan {
+    pub k: usize,
+    pub n: usize,
+    pub tiles_k: usize,
+    pub tiles_n: usize,
+    /// Raw `[expert_ptr, k_rate, codebook_id, shape_stride]` rows uploaded to the kernel.
+    pub table: Vec<[u32; 4]>,
+    pub expert_idx: usize,
+    /// Starting offset of this expert's tile payload in `Exl3Linear::trellis`, in little-endian `u16` words.
+    pub word_offset: usize,
+    pub words_per_tile: usize,
+    /// Tile records of this expert (`tiles_k * tiles_n`).
+    pub shape_stride: usize,
+    pub rate: KRate,
+    pub codebook: Codebook,
+}
+
+impl KernelPlan {
+    /// Whether a single-row fused GEMV kernel applies (`m == 1`; larger batches use the fused GEMM kernel).
+    pub fn uses_gemv(&self, m: usize) -> bool { m == 1 }
+
+    /// Expert payload words needed by this plan (`word_offset + shape_stride * words_per_tile`).
+    pub fn needed_words(&self) -> usize {
+        self.word_offset + self.shape_stride.saturating_mul(self.words_per_tile)
+    }
+
+    /// Little-endian bytes of the metadata table, matching its device layout.
+    pub fn meta_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.table.len() * 16);
+        for row in &self.table {
+            for &v in row { out.extend_from_slice(&v.to_le_bytes()); }
+        }
+        out
+    }
+}
+
+fn validate_linear_common(linear: &Exl3Linear, ragged: bool) -> Result<()> {
+    if linear.k == 0 || linear.n == 0 {
+        bail!("{}: zero dimension k={} n={}", linear.key, linear.k, linear.n);
+    }
+    if linear.k % 128 != 0 || linear.n % 128 != 0 {
+        bail!("{}: fused EXL3 forward requires k {} and n {} divisible by 128", linear.key, linear.k, linear.n);
+    }
+    if linear.suh.len() != linear.k {
+        bail!("{}: suh length {} != k {}", linear.key, linear.suh.len(), linear.k);
+    }
+    if linear.svh.len() != linear.n {
+        bail!("{}: svh length {} != n {}", linear.key, linear.svh.len(), linear.n);
+    }
+    if let Some(b) = &linear.bias {
+        if b.len() != linear.n {
+            bail!("{}: bias length {} != n {}", linear.key, b.len(), linear.n);
+        }
+    }
+    linear.rate.require_codebook(linear.cb)?;
+    if linear.rate.words_per_tile() != linear.trellis_shape[2] {
+        bail!(
+            "{}: trellis words {} != rate {} words {}",
+            linear.key, linear.trellis_shape[2], linear.rate.as_f32(), linear.rate.words_per_tile()
+        );
+    }
+    if linear.trellis_shape[0] * 16 != linear.k || linear.trellis_shape[1] * 16 != linear.n {
+        bail!("{}: trellis shape {:?} does not match k={} n={}", linear.key, linear.trellis_shape, linear.k, linear.n);
+    }
+    if !ragged { linear.validate()?; }
+    Ok(())
+}
+
+/// Resolve the kernel metadata table and expert payload offset for `linear`, optionally from a ragged mixed-K table.
+/// `expert_idx` selects the row when `ragged` is given (`0` for a uniform linear).
+pub fn plan_kernel(linear: &Exl3Linear, ragged: Option<&RaggedExperts>, expert_idx: usize) -> Result<KernelPlan> {
+    validate_linear_common(linear, ragged.is_some())?;
+    let tiles_k = linear.trellis_shape[0];
+    let tiles_n = linear.trellis_shape[1];
+    let shape_stride = tiles_k.checked_mul(tiles_n).ok_or_else(|| anyhow::anyhow!("{}: tile shape overflow", linear.key))?;
+    let (table, word_offset, rate, codebook) = match ragged {
+        None => {
+            if expert_idx != 0 {
+                bail!("{}: expert_idx {expert_idx} needs a ragged expert table", linear.key);
+            }
+            let entry = [0u32, linear.rate.x2(), u32::from(linear.cb.id()), shape_stride as u32];
+            (vec![entry], 0usize, linear.rate, linear.cb)
+        }
+        Some(ragged) => {
+            if expert_idx >= ragged.len() {
+                bail!("{}: expert_idx {expert_idx} out of range for {} ragged entries", linear.key, ragged.len());
+            }
+            let mut prefix_tiles = 0usize;
+            let mut word_offset = 0usize;
+            let mut selected = None;
+            for (i, e) in ragged.entries().iter().enumerate() {
+                let e_rate = e.rate()?;
+                let e_cb = e.codebook()?;
+                e_rate.require_codebook(e_cb)?;
+                let stride = usize::try_from(e.shape_stride).unwrap_or(0);
+                if stride == 0 { bail!("{}: ragged entry {i} has shape_stride 0", linear.key); }
+                if usize::try_from(e.expert_ptr)? != prefix_tiles {
+                    bail!(
+                        "{}: ragged entry {i} expert_ptr {} != cumulative tile offset {prefix_tiles}",
+                        linear.key, e.expert_ptr
+                    );
+                }
+                let wpt = e_rate.words_per_tile();
+                if i == expert_idx {
+                    if stride != shape_stride {
+                        bail!(
+                            "{}: ragged entry {i} shape_stride {stride} != tiles_k*tiles_n {shape_stride}",
+                            linear.key
+                        );
+                    }
+                    if e_rate != linear.rate || e_cb != linear.cb {
+                        bail!(
+                            "{}: ragged entry {i} ({}, {}) != linear ({} , {})",
+                            linear.key, e_rate.as_f32(), e_cb.name(), linear.rate.as_f32(), linear.cb.name()
+                        );
+                    }
+                    selected = Some((word_offset, wpt, e_rate, e_cb));
+                }
+                prefix_tiles = prefix_tiles.checked_add(stride)
+                    .ok_or_else(|| anyhow::anyhow!("{}: ragged tile count overflow", linear.key))?;
+                word_offset = word_offset.checked_add(stride.checked_mul(wpt)
+                    .ok_or_else(|| anyhow::anyhow!("{}: ragged payload size overflow", linear.key))?)
+                    .ok_or_else(|| anyhow::anyhow!("{}: ragged payload size overflow", linear.key))?;
+            }
+            let (word_offset, _wpt, e_rate, e_cb) = selected
+                .ok_or_else(|| anyhow::anyhow!("{}: missing ragged entry {expert_idx}", linear.key))?;
+            (ragged.entries().iter().map(|e| e.raw()).collect(), word_offset, e_rate, e_cb)
+        }
+    };
+    let wpt = rate.words_per_tile();
+    if wpt != linear.rate.words_per_tile() {
+        bail!("{}: expert rate {} words {wpt} != trellis rate {} words {}", linear.key, rate.as_f32(), linear.rate.as_f32(), linear.rate.words_per_tile());
+    }
+    let plan = KernelPlan {
+        k: linear.k,
+        n: linear.n,
+        tiles_k,
+        tiles_n,
+        table,
+        expert_idx,
+        word_offset,
+        words_per_tile: wpt,
+        shape_stride,
+        rate,
+        codebook,
+    };
+    if linear.trellis.len() < plan.needed_words() {
+        bail!(
+            "{}: trellis payload has {} words, expert {} needs {} (offset {} + {} tiles x {} words)",
+            linear.key, linear.trellis.len(), expert_idx, plan.needed_words(), word_offset, shape_stride, wpt
+        );
+    }
+    Ok(plan)
+}
+
+/// Slice one expert's tile payload out of `linear.trellis` and slice the matching `TrellisView`.
+pub fn expert_trellis<'a>(linear: &'a Exl3Linear, plan: &KernelPlan) -> Result<TrellisView<'a>> {
+    let start = plan.word_offset;
+    let end = start.checked_add(plan.shape_stride.checked_mul(plan.words_per_tile)
+        .ok_or_else(|| anyhow::anyhow!("{}: expert payload overflow", linear.key))?)
+        .ok_or_else(|| anyhow::anyhow!("{}: expert payload overflow", linear.key))?;
+    if end > linear.trellis.len() {
+        bail!("{}: expert payload range {start}..{end} exceeds {} trellis words", linear.key, linear.trellis.len());
+    }
+    TrellisView::new(&[plan.tiles_k, plan.tiles_n, plan.words_per_tile], &linear.trellis[start..end])
+}
+
+/// Compute backend seam: the CPU implementation is the bit-exact reference; CUDA implements the same trait.
+pub trait Exl3Backend {
+    /// `"cpu"` or `"cuda"`.
+    fn name(&self) -> &'static str;
+
+    /// `y[m, n] = x[m, k] * W` for `linear` (or `expert_idx` of `ragged` when a ragged table is given).
+    fn forward(
+        &self,
+        linear: &Exl3Linear,
+        ragged: Option<&RaggedExperts>,
+        expert_idx: usize,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>>;
+}
+
+/// CPU reference dispatch; honours the ragged table by slicing the selected expert's payload (no padding).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuExl3Backend;
+
+impl Exl3Backend for CpuExl3Backend {
+    fn name(&self) -> &'static str { "cpu" }
+
+    fn forward(
+        &self,
+        linear: &Exl3Linear,
+        ragged: Option<&RaggedExperts>,
+        expert_idx: usize,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>> {
+        let plan = plan_kernel(linear, ragged, expert_idx)?;
+        if m == 0 {
+            if !x.is_empty() { bail!("{}: x has {} values, expected 0x{}", linear.key, x.len(), plan.k); }
+            return Ok(Vec::new());
+        }
+        let view = expert_trellis(linear, &plan)?;
+        forward_cpu(x, m, &view, &linear.suh, &linear.svh, linear.bias.as_deref(), plan.codebook, plan.rate)
+    }
+}
+
+/// Requested EXL3 compute backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exl3BackendKind {
+    /// CUDA when a handle is available and the EXL3 module compiles/loads, else CPU.
+    Auto,
+    Cpu,
+    Cuda,
+}
+
+impl Exl3BackendKind {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cpu" | "host" => Some(Self::Cpu),
+            "cuda" | "gpu" => Some(Self::Cuda),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Cpu => "cpu", Self::Cuda => "cuda" }
+    }
+}
+
+/// Resolve a backend choice. `Auto` uses CUDA when `gpu` is given and the EXL3 kernel module loads, otherwise falls
+/// back to CPU. `Cuda` without a usable handle returns a clear "CUDA unavailable" error; CPU never needs a GPU.
+pub fn resolve_backend<'a>(
+    kind: Exl3BackendKind,
+    gpu: Option<&'a crate::cuda::Gpu>,
+) -> Result<Box<dyn Exl3Backend + 'a>> {
+    match kind {
+        Exl3BackendKind::Cpu => Ok(Box::new(CpuExl3Backend)),
+        Exl3BackendKind::Auto => {
+            if let Some(gpu) = gpu {
+                match crate::cuda::Exl3CudaBackend::new(gpu) {
+                    Ok(b) => return Ok(Box::new(b)),
+                    Err(e) => crate::detail!("EXL3 CUDA unavailable, falling back to CPU: {e:#}"),
+                }
+            }
+            Ok(Box::new(CpuExl3Backend))
+        }
+        Exl3BackendKind::Cuda => {
+            let gpu = gpu.ok_or_else(|| anyhow::anyhow!(
+                "CUDA unavailable for EXL3 backend: no CUDA device handle (open a GPU first, or use --backend cpu)"
+            ))?;
+            let b = crate::cuda::Exl3CudaBackend::new(gpu)
+                .map_err(|e| anyhow::anyhow!("CUDA unavailable for EXL3 backend: {e:#}"))?;
+            Ok(Box::new(b))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exl3::codebook::Codebook;
+    use crate::exl3::format::ExpertEntry;
+    use crate::exl3::trellis::{forward_cpu, pack_windows_u16, tensor_core_perm};
+
+    fn linear(key: &str, rate: KRate, cb: Codebook, tiles_k: usize, tiles_n: usize, trellis: Vec<i16>) -> Exl3Linear {
+        let k = tiles_k * 16;
+        let n = tiles_n * 16;
+        Exl3Linear {
+            key: key.to_string(),
+            k,
+            n,
+            cb,
+            rate,
+            trellis_shape: [tiles_k, tiles_n, rate.words_per_tile()],
+            trellis,
+            suh: vec![1.0; k],
+            svh: vec![1.0; n],
+            bias: None,
+            mcg_marker: cb == Codebook::Mcg,
+            mul1_marker: cb == Codebook::Mul1,
+        }
+    }
+
+    fn packed_tiles(rate: KRate, tiles: usize, seed: u64) -> Vec<i16> {
+        let mut s = seed;
+        let mut out = Vec::with_capacity(tiles * rate.words_per_tile());
+        let perm = tensor_core_perm();
+        let _ = perm;
+        for _ in 0..tiles {
+            let mut windows = [0u16; 256];
+            for w in windows.iter_mut() {
+                s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                *w = s as u16;
+            }
+            let packed = pack_windows_u16(&windows, rate).unwrap();
+            out.extend(packed.iter().map(|&w| w as i16));
+        }
+        out
+    }
+
+    #[test]
+    fn uniform_plan_has_one_entry_and_all_rates_and_codebooks_validate() {
+        let cases: Vec<(KRate, Codebook)> = (1..=8)
+            .flat_map(|k| [Codebook::Inst3, Codebook::Mcg, Codebook::Mul1].map(|cb| (KRate::new(k, false).unwrap(), cb)))
+            .chain((1..=3).map(|k| (KRate::new(k, true).unwrap(), Codebook::Mul1)))
+            .collect();
+        for (rate, cb) in cases {
+            let tile_count = 8 * 8;
+            let lin = linear("m", rate, cb, 8, 8, vec![0i16; tile_count * rate.words_per_tile()]);
+            let plan = plan_kernel(&lin, None, 0).unwrap();
+            assert_eq!(plan.table, vec![[0, rate.x2(), u32::from(cb.id()), tile_count as u32]]);
+            assert_eq!(plan.word_offset, 0);
+            assert_eq!(plan.words_per_tile, rate.words_per_tile());
+            assert_eq!(plan.shape_stride, tile_count);
+            assert_eq!(plan.needed_words(), tile_count * rate.words_per_tile());
+            assert!(plan.uses_gemv(1));
+            assert!(!plan.uses_gemv(2));
+            let bytes = plan.meta_bytes();
+            assert_eq!(bytes.len(), 16);
+            assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), rate.x2());
+            // Wrong expert_idx needs a ragged table.
+            assert!(plan_kernel(&lin, None, 1).is_err());
+        }
+        // Half-bit requires mul1.
+        let bad = linear("h", KRate::new(2, false).unwrap(), Codebook::Inst3, 8, 8, vec![0i16; 64 * 32]);
+        let _ = bad;
+        let half_wpt = KRate::new(2, true).unwrap().words_per_tile();
+        let bad = linear("h", KRate::new(2, true).unwrap(), Codebook::Inst3, 8, 8, vec![0i16; 64 * half_wpt]);
+        assert!(plan_kernel(&bad, None, 0).is_err());
+    }
+
+    #[test]
+    fn ragged_plan_uses_per_expert_rates_without_padding_and_cpu_fallback_matches() {
+        let experts = [
+            (KRate::new(2, false).unwrap(), Codebook::Inst3),
+            (KRate::new(4, false).unwrap(), Codebook::Mcg),
+            (KRate::new(3, true).unwrap(), Codebook::Mul1),
+        ];
+        let tiles = 64usize; // 128 x 128 tensors
+        let mut payload = Vec::new();
+        let mut entries = Vec::new();
+        let mut tile_ptr = 0u32;
+        for (i, (rate, cb)) in experts.iter().enumerate() {
+            entries.push(ExpertEntry::new(tile_ptr, *rate, *cb, tiles as u32));
+            tile_ptr += tiles as u32;
+            payload.extend(packed_tiles(*rate, tiles, 0x1234 + i as u64));
+        }
+        let ragged = RaggedExperts::from_entries(entries).unwrap();
+        let total_words: usize = experts.iter().map(|(r, _)| tiles * r.words_per_tile()).sum();
+        assert_eq!(payload.len(), total_words);
+        // The table's actual payload is smaller than padding every expert to the widest rate (8 bit would be 4x).
+        assert_eq!(ragged.host_payload_bytes(), total_words * 2);
+        assert!(ragged.host_payload_bytes() < ragged.padded_payload_bytes());
+
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let x: Vec<f32> = (0..128).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+        }).collect();
+
+        let mut word_off = 0usize;
+        for (i, (rate, cb)) in experts.iter().enumerate() {
+            let mut lin = linear("layer.mlp.experts", *rate, *cb, 8, 8, payload.clone());
+            // Mixed-K packed payload has extra words beyond this expert; common validation allows it for a ragged table.
+            let _ = &mut lin;
+            let plan = plan_kernel(&lin, Some(&ragged), i).unwrap();
+            assert_eq!(plan.words_per_tile, rate.words_per_tile());
+            assert_eq!(plan.word_offset, word_off);
+            assert_eq!(plan.expert_idx, i);
+            assert_eq!(plan.table.len(), experts.len());
+            assert_eq!(plan.table[i], ragged.get(i).unwrap().raw());
+            assert_eq!(plan.needed_words(), word_off + tiles * rate.words_per_tile());
+
+            // CPU fallback via the trait must equal forward_cpu on the sliced expert payload.
+            let backend = CpuExl3Backend;
+            let got = backend.forward(&lin, Some(&ragged), i, &x, 1).unwrap();
+            let view = expert_trellis(&lin, &plan).unwrap();
+            let want = forward_cpu(&x, 1, &view, &lin.suh, &lin.svh, None, *cb, *rate).unwrap();
+            assert_eq!(got.len(), 128);
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(got.iter().all(|v| v.is_finite()));
+            word_off += tiles * rate.words_per_tile();
+        }
+        // Out-of-range expert, wrong rate/codebook, and a non-cumulative expert_ptr are rejected.
+        let lin = linear("layer.mlp.experts", experts[0].0, experts[0].1, 8, 8, payload.clone());
+        assert!(plan_kernel(&lin, Some(&ragged), 3).is_err());
+        let wrong = linear("layer.mlp.experts", experts[1].0, experts[1].1, 8, 8, payload.clone());
+        assert!(plan_kernel(&wrong, Some(&ragged), 0).is_err());
+        let mut bad_entries = ragged.entries().to_vec();
+        bad_entries[1].expert_ptr += 1;
+        let bad = RaggedExperts::from_entries(bad_entries).unwrap();
+        assert!(plan_kernel(&lin, Some(&bad), 1).is_err());
+        // Payload shorter than the table claims is rejected.
+        let short = linear("layer.mlp.experts", experts[0].0, experts[0].1, 8, 8, payload[..tiles * experts[0].0.words_per_tile()].to_vec());
+        assert!(plan_kernel(&short, Some(&ragged), 1).is_err());
+    }
+
+    #[test]
+    fn backend_kind_parsing_and_cpu_fallback_errors_clearly_without_cuda() {
+        assert_eq!(Exl3BackendKind::parse("auto"), Some(Exl3BackendKind::Auto));
+        assert_eq!(Exl3BackendKind::parse("CPU"), Some(Exl3BackendKind::Cpu));
+        assert_eq!(Exl3BackendKind::parse("cuda"), Some(Exl3BackendKind::Cuda));
+        assert_eq!(Exl3BackendKind::parse("vulkan"), None);
+        assert_eq!(resolve_backend(Exl3BackendKind::Cpu, None).unwrap().name(), "cpu");
+        assert_eq!(resolve_backend(Exl3BackendKind::Auto, None).unwrap().name(), "cpu");
+        let err = resolve_backend(Exl3BackendKind::Cuda, None).err().unwrap().to_string();
+        assert!(err.contains("CUDA unavailable"), "{err}");
+    }
+}

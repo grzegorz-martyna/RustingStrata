@@ -2,6 +2,7 @@
 //! rest run on the CPU (`cpu_moe`) while the GPU computes hits and the shared expert. Mirrors `model.rs`.
 
 use crate::config::LayerKind;
+use crate::cancel::{Boundary, CancellationToken};
 use crate::cpu_worker::{CpuWorker, TMAX};
 
 /// Slots that `step_rows` decodes in one forward (its graphs are keyed by up to this many slots); `TMAX` is the
@@ -2155,14 +2156,20 @@ impl<'a> GpuModel<'a> {
     /// The system prefix must be within `keep` and end before the first image, otherwise it is ignored.
     pub fn prefill_image_cached_with(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
         between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        self.prefill_image_cached_with_cancel(p, embs, hashes, sys, keep, between, &CancellationToken::new())
+    }
+
+    /// `prefill_image_cached_with` with cancellation checked at every batched image/text chunk and row boundary.
+    pub fn prefill_image_cached_with_cancel(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken) -> anyhow::Result<(Vec<f32>, usize)> {
         ensure!(self.rpc.is_empty(), "images do not work with --rpc");
-        let r = self.prefill_image_body(p, embs, hashes, sys, keep, between);
+        let r = self.prefill_image_body(p, embs, hashes, sys, keep, between, cancel);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
     fn prefill_image_body(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize,
-        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<(Vec<f32>, usize)> {
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken) -> anyhow::Result<(Vec<f32>, usize)> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash. The drafters are set
         // aside until the next text prompt (`drafts_back`).
@@ -2193,16 +2200,16 @@ impl<'a> GpuModel<'a> {
         let reused = self.cache_begin(&keys, keep)?;
         crate::term::reused(reused);
         if sys > reused {
-            self.prefill_image_range(p, embs, reused, sys, between)?;
+            self.prefill_image_range(p, embs, reused, sys, between, cancel)?;
             self.stash(&keys[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_image_range(p, embs, from, keep, between)?;
+            self.prefill_image_range(p, embs, from, keep, between, cancel)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner) = (keys[..keep].to_vec(), self.owner);
         }
-        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between)?;
+        let logits = self.prefill_image_range(p, embs, from.max(keep), p.ids.len(), between, cancel)?;
         self.rope_offset = p.next_position - self.pos as i32;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
@@ -2255,7 +2262,7 @@ impl<'a> GpuModel<'a> {
 
     /// Rows `from..to` of an image prompt, from position `from`; returns the last row's logits.
     fn prefill_image_range(&mut self, p: &crate::vision::Prompt, embs: &[Vec<Vec<f32>>], from: usize, to: usize,
-        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
+        between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken) -> anyhow::Result<Vec<f32>> {
         let cur = self.cur;
         let mut logits = Vec::new();
         // Text runs go through the batched prefill: their positions follow one another, shifted by `rope_offset`.
@@ -2264,7 +2271,7 @@ impl<'a> GpuModel<'a> {
         let text = |s: &mut Self, a: usize, b: usize, logits: &mut Vec<f32>, between: Between<Self>| -> anyhow::Result<()> {
             if a >= b { return Ok(()) }
             s.rope_offset = p.positions[a][0] - s.pos as i32;
-            *logits = s.prefill_with(&p.ids[a..b], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) })?;
+            *logits = s.prefill_with_cancel(&p.ids[a..b], &mut |s| { between(s)?; s.use_slot(cur); Ok(()) }, cancel)?;
             Ok(())
         };
         let mut i = from;
@@ -2278,12 +2285,14 @@ impl<'a> GpuModel<'a> {
             let (mut k, mut since) = (i.max(span.start) - span.start, 0);
             let stop = end.min(to) - span.start;
             while k < stop {
+                cancel.check(Boundary::Chunk)?;
                 if since >= 64 { between(self)?; self.use_slot(cur); since = 0; }
                 let j = span.start + k;
                 let n = self.prefill_image_rows(&e[k..stop], &p.positions[j..span.start + stop], &p.ids[j..span.start + stop])?;
-                if n > 0 { (k, since) = (k + n, 64); continue; }
+                if n > 0 { (k, since) = (k + n, 64); cancel.check(Boundary::Chunk)?; continue; }
                 logits = self.step_embed(&e[k], p.positions[j], p.ids[j])?;
                 (k, since) = (k + 1, since + 1);
+                cancel.check(Boundary::Token)?;
             }
             i = end.min(to);
         }

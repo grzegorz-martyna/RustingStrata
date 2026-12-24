@@ -2,6 +2,9 @@ pub mod memory;
 pub mod host_attn;
 pub mod term;
 pub mod calibrate;
+pub mod cancel;
+pub mod exl3;
+pub mod kvarn;
 
 /// `--ctx` when it was given on the command line, else 0. The models outside the main engine (Inkling 2, Hy4, GLM,
 /// DeepSeek, Gemma 4) read it through [`ctx_limit`].
@@ -49,6 +52,7 @@ pub mod ngram;
 pub mod raon;
 pub mod muse_glimmer;
 pub mod kv_turbo;
+pub mod klref;
 
 /// Fixtures shared by the unit tests (a tiny GGUF built in a temp file).
 #[cfg(test)]

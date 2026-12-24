@@ -1,56 +1,59 @@
 # Compare RustingStrata and llama.cpp
 
-Use the same machine and GGUF revision, including the same Engram or PLE file when the model uses one.
-Run one engine at a time. Close other GPU workloads and record the driver, backend, engine revisions and free VRAM.
-For a split model, record the layer split and CPU expert placement in both engines.
+Use the same machine, GGUF revision, prompt tokenizer/template, backend flags and Engram/PLE file. Run one engine at a time; record driver, engine revisions, layer split and CPU-expert placement.
 
-## Check the raw prompt
-
-These Bash commands use a small Qwen GGUF that fits on one GPU. Start with one slot, greedy decoding,
-no draft or MTP, and f16 for both K and V. Set `M` to your file. Use a longer prompt for a speed test.
+## Normalized speed bench
 
 ```bash
-M="$HOME/models/Qwen3-0.6B-Q8_0.gguf"
-P='The capital of France is'
+# RustingStrata: greedy/temp 0, fixed seed, 1 discarded warmup per depth, timed repeats, Markdown table.
+rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42
+rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42 --json
+
+# llama.cpp: same file/GPU; tune -ncmoe/-ub for the file and record the flags.
+llama-bench -m "$M" -fa 1 -t 6 -r 5 -p 512,4096 -n 128
+```
+
+| Field | RustingStrata | llama.cpp |
+|---|---|---|
+| Prefill (pp) | mean (min-max) tok/s per `--pp` depth | `pp512`/`pp4096` |
+| Decode (tg) | mean (min-max) tok/s per `--pp` depth | `tg128` |
+| Warmup | discarded pass per depth (`--warmup 1`) | `-r` repeats (run at least one warmup) |
+| Sampling | greedy, fixed seed reported | greedy `-n 128` (no sampling) |
+| Memory | peak RAM (`VmHWM`) and approximate peak VRAM | `n_gpu_layers`, offload flags |
+
+## Saved-reference KL (quality)
+
+Standardized reference: versioned `STRKREF\0` v1 header with vocabulary, context length, chunk count, prompt token IDs, scored target IDs, then raw little-endian `f32` logits per scored position. KL uses stable `f64` log-sum-exp and forward `D_KL(P || Q)` (P = reference, Q = candidate).
+
+```bash
+# Reference run: scores perplexity and writes ref.kref.
+rustingstrata perplexity --model "$M_REF" --file corpus.txt --ctx-len 512 --chunks 36 --gpu --mtp 0 --ref-out ref.kref
+
+# Candidate run: re-runs saved prompt tokens greedily and compares.
+rustingstrata kl --model "$M_NEW" --ref ref.kref --gpu --mtp 0
+rustingstrata kl --model "$M_NEW" --ref ref.kref --gpu --mtp 0 --json
+```
+
+`kl` output: forward KL median (primary), mean, p99, max, reference/candidate PPL, top-1 agreement. `--json` schema is `strata.kl.v1`.
+
+## Legacy llama.cpp KLD base
+
+`perplexity --kld-base FILE` still writes llama-perplexity's `_logits_` format, comparable with `llama-perplexity --kl-divergence --kl-divergence-base` or `tools/kld_compare.py`.
+
+```bash
+rustingstrata perplexity --model "$M" --file corpus.txt --ctx-len 512 --chunks 36 --gpu --mtp 0 --kld-base rusting.bin
+tools/kld_compare.py rusting.bin llama.bin
+llama-perplexity -m "$M" -f corpus.txt -c 512 --chunks 36 --kl-divergence --kl-divergence-base rusting.bin
+```
+
+## Prompt/chat checks
+
+Use greedy, f16 KV, no drafts/MTP, one slot for the baseline. Compare token counts first (BOS/newline/EOS differences), then first differing token; `tools/parity.py` checks token-by-token agreement on supported models.
+
+```bash
 rustingstrata generate --model "$M" --gpu --backend vulkan --device 0 \
   --ctx 8192 --kv f16 --threads 6 --chunk 512 --mtp 0 --fixed-experts \
-  --temp 0 --repeat-penalty 1 --prompt "$P" -n 128
+  --temp 0 --repeat-penalty 1 --prompt 'The capital of France is' -n 128
 ```
 
-Once that process exits, start a Vulkan build of llama.cpp on the same GPU. Check the device in the startup log.
-For models larger than VRAM, tune offload for each engine and include both commands with the result.
-
-```bash
-llama-server -m "$M" --host 127.0.0.1 --port 18236 -np 1 -c 8192 \
-  -t 6 -ngl 99 -b 512 -ub 512 -ctk f16 -ctv f16
-```
-
-In another terminal, send the same text without a chat template. This example uses `jq` and `curl`.
-
-```bash
-P='The capital of France is'
-jq -n --arg p "$P" '{prompt:$p,n_predict:128,temperature:0,repeat_penalty:1,cache_prompt:false}' |
-  curl -fsS http://127.0.0.1:18236/completion -H 'Content-Type: application/json' --data-binary @- |
-  jq '{content,tokens_evaluated,tokens_predicted,timings}'
-```
-
-Compare the token counts first. A leading BOS token or a trailing newline can change them. An early EOS can
-shorten the reply. If outputs diverge, compare the first differing token before drawing conclusions about speed.
-For a token-by-token check on supported models, see [the parity tool](../tools/parity.py).
-
-## Measure a chat workload
-
-Use both engines as servers for latency comparisons. Run the same client against each with the same request body,
-chat template, system prompt, thinking setting, output limit and sampling parameters. Check the client's overrides.
-For example, compare `--kv q8-q4` with `-ctk q8_0 -ctv q4_0`. Keep MTP off in both for the baseline.
-Report a second run with MTP separately.
-
-1. Warm up each server. Run at least three measured requests at each prompt length. Specify the number of input,
-   cached and generated tokens. Keep cold prompts and reused prefixes in separate results.
-2. Measure time to first generated token from request start. Count reasoning tokens too. For a reply of N tokens,
-   decode speed is (N - 1) divided by the seconds from the first to the last token.
-3. Report the median and range at each depth. Include the prompt, exact commands, memory settings and whether
-   the model fit in RAM. A long prompt with a cold page cache can spend much of its time reading the model.
-
-The `generate` summary and llama.cpp's `timings` describe work inside each engine. Client timings also include
-request handling, queueing and transport. Keep these measurements separate.
+For server latency, use the same request body/template/system/thinking/sampling on both engines; warm up; report median/range at each prompt depth; separate cold prompts from reused prefixes and in-engine timings from client wall time. See [BENCHMARKS.md](BENCHMARKS.md).

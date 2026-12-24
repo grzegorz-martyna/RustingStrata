@@ -21,5 +21,10 @@ COPY --from=build /src/target/release/rustingstrata /usr/local/bin/
 ENV STRATA_NVRTC=libnvrtc.so.12 XDG_CACHE_HOME=/cache NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 VOLUME ["/cache", "/models"]
 EXPOSE 8080
+# Exec-form ENTRYPOINT/CMD (no shell wrapper) + STOPSIGNAL: `docker stop`/compose SIGTERM reaches the binary
+# directly and fires the shared cancellation token (src/cancel.rs); in-flight requests stop at token/chunk
+# boundaries (disclosed in logs and stream-end metadata). Set `stop_grace_period` in compose (see
+# docker-compose.yml) so the bounded stop fits inside the grace period.
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["rustingstrata"]
 CMD ["serve", "--gpu", "--addr", "0.0.0.0:8080", "--models-dir", "/models"]

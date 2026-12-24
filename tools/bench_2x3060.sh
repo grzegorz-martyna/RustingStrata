@@ -51,11 +51,22 @@ for ctx in $ctx_list; do
       fi
     fi
     row=$(grep -E '^pp ' "$log" | tail -1 || true)
+    if [ -n "$row" ]; then
+      # Legacy text row: `pp  512: prefill V (...) tok/s | tg 32: decode D (...) tok/s`.
+      prefill=$(awk '{print $4}' <<<"$row")
+      decode=$(awk '{print $11}' <<<"$row")
+    else
+      # Default Markdown row: `| 512 | 32 | V (...) | D (...) |`.
+      row=$(grep -E '^\| *[0-9]+ *\| *[0-9]+ *\|' "$log" | tail -1 || true)
+      if [ -n "$row" ]; then
+        prefill=$(awk -F'|' '{s=$4; gsub(/^ +| +$/, "", s); split(s, a, " "); print a[1]}' <<<"$row")
+        decode=$(awk -F'|' '{s=$5; gsub(/^ +| +$/, "", s); split(s, a, " "); print a[1]}' <<<"$row")
+      fi
+    fi
     if [ -z "$row" ]; then
       echo "ctx $ctx pp $pp: no result"; sed -n '1,20p' "$log"; rm -f "$log"; fail=$((fail+1)); continue
     fi
-    # `pp  512: prefill V (...) tok/s | tg 32: decode D (...) tok/s`.
-    printf '%-8s %-10s %10s %10s\n' "$ctx" "$pp" "$(awk '{print $4}' <<<"$row")" "$(awk '{print $11}' <<<"$row")"
+    printf '%-8s %-10s %10s %10s\n' "$ctx" "$pp" "$prefill" "$decode"
     grep -E '^inkling2: preloaded' "$log" | sed 's/^inkling2: /  /' || true
     rm -f "$log"
   done

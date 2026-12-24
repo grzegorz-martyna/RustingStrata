@@ -256,8 +256,8 @@ ExecStart=/usr/local/bin/rustingstrata serve --model /srv/models/Qwen3.6-35B-A3B
 StateDirectory=strata
 Restart=on-failure
 RestartSec=5
-# Accepted requests (queued ones too) finish before the server stops; that needs more than the default 90 s.
-TimeoutStopSec=300
+# SIGTERM cancels active requests at the next token/chunk boundary and refuses new ones; allow cleanup time.
+TimeoutStopSec=60
 
 [Install]
 WantedBy=multi-user.target
@@ -275,11 +275,13 @@ journalctl -u strata -f
 - The first start after an update compiles the CUDA kernels (about 15 s). `/health` answers `503` until the model has
   loaded.
 - When the GPU device is lost (a driver reset, a GPU hang), `serve` exits with status 1 and systemd starts it again.
-- On `SIGTERM` (`systemctl stop` or `restart`), new requests and `/health` get `503` with `Retry-After: 5`, and the
-  accepted requests finish, queued ones too. `TimeoutStopSec` must cover a full queue (or keep `--max-waiting` low):
-  after it systemd sends `SIGKILL`.
-- Behind a load balancer, restarting one server at a time cuts no reply.
-- Ctrl+C stops at once. On Windows there is no such drain.
+- On `SIGTERM`/`SIGINT` (`systemctl stop`/`restart`, Docker stop), the shared cancellation token makes new requests
+  and `/health` return `503` with `Retry-After: 5`; active prefills stop at the next chunk boundary, decode stops at
+  the next token boundary, and queued requests are cancelled. Shared KV prefixes stay, unshared tiles are recycled.
+  Each abort is disclosed in the log and stream/response metadata (`finish: "abort"`, `"abort"` object). See
+  [SERVER.md](SERVER.md). `TimeoutStopSec` must exceed one chunk/cleanup; afterwards systemd sends `SIGKILL`.
+- Behind a load balancer, restarting one server at a time drops in-flight chunks/tokens explicitly instead of hiding them.
+- On Windows there is no systemd drain; Ctrl+C uses the same cancellation token.
 
 ## Docker
 
@@ -295,6 +297,10 @@ docker run -d --name strata --gpus all -p 127.0.0.1:8080:8080 \
 docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache rustingstrata calibrate --model /models/model.gguf
 ```
 
+- The image uses exec-form `ENTRYPOINT ["rustingstrata"]` and `STOPSIGNAL SIGTERM`; `docker stop`/Compose sends
+  `SIGTERM` straight to the binary. `docker-compose.yml` sets `stop_grace_period: 30s` (raise for very large
+  `--chunk`); the server cancels active work at chunk/token boundaries and discloses aborts in logs/stream metadata.
+  See [SERVER.md](SERVER.md).
 - The default command is `serve --gpu --addr 0.0.0.0:8080 --models-dir /models`. No model is loaded at the start, so
   `/health` answers `503`. Pick a file of `/models` on the chat page at http://127.0.0.1:8080.
 - Arguments after the image name replace the command, for example

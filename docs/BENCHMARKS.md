@@ -16,6 +16,16 @@ Server method, for the entries that name it: both engines run as servers and ans
 `/v1/chat/completions` request with 128 reply tokens, greedy. Prefill is the prompt tokens over the time to the first
 token. Decode is the other 127 tokens over the rest. Each server first answers one request that is not counted.
 
+## Reproducible bench command
+
+```bash
+# Markdown table default; greedy/temp 0, fixed seed, 1 discarded warmup per depth, --reps timed runs.
+rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42
+rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42 --json
+```
+
+Output includes prefill/decode mean and min-max tok/s per depth plus peak RAM (`VmHWM`) and approximate peak VRAM. JSON schema remains `strata.bench.v1` with the new fields added. The table below records historical runs with their original commands/methods; see [COMPARING.md](COMPARING.md) for bench and saved-reference KL commands.
+
 ## Summary
 
 | Model (file) | Decode, RustingStrata | Decode, llama.cpp | Other engine | Entry |

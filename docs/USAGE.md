@@ -12,11 +12,14 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
 | `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Speed test. One untimed prefill at the first prompt length warms up the model. Each measured run starts with a reset. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`. |
+| `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. |
+| `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. |
+| `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`. |
+| `exl3 --model DIR` | Inspect EXL3 checkpoint: rates/codebooks, mixed-K/half-bit ragged accounting, honest RAM/VRAM residency, optional `--smoke` CPU/CUDA forward. See [QUANTIZATION.md](QUANTIZATION.md). |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
-| `info`, `check`, `perplexity`, `score` | Developer tools. Run them with `--help`. |
+| `info`, `check`, `score` | Developer tools. Run them with `--help`. |
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
@@ -24,6 +27,36 @@ turns them off.
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
 updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
+
+## Bench, perplexity and KL
+
+```bash
+# Deterministic bench (greedy/temp 0, fixed seed, 1 warmup per depth, reps measured).
+rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42
+rustingstrata bench --model "$M" --gpu --pp 512,8192 --tg 128 --reps 3 --warmup 1 --json
+rustingstrata bench --model "$M" --gpu --prompt-file prompt.txt --json-out bench.json
+
+# Perplexity and saved standardized reference (STRKREF v1: versioned header + tokens + raw f32 logits).
+rustingstrata perplexity --model "$M" --file corpus.txt --ctx-len 512 --chunks 36 --gpu --ref-out ref.kref
+rustingstrata perplexity --model "$M" --file corpus.txt --ctx-len 512 --gpu --kld-base legacy.bin
+
+# KL against the saved reference.
+rustingstrata kl --model "$M" --ref ref.kref --gpu
+rustingstrata kl --model "$M" --ref ref.kref --gpu --json
+```
+
+| Bench flag | Default | Meaning |
+|---|---|---|
+| `--pp LIST` | `512,4096` | Comma-separated prompt depths (tokens). |
+| `--tg N` | `128` | Decode tokens per run. |
+| `--reps N` | `3` | Timed repeats per depth. |
+| `--warmup N` | `1` | Discarded warmup passes per depth. |
+| `--seed N` | `42` | Fixed deterministic seed recorded in output. |
+| `--json` | off | Print JSON (`strata.bench.v1`) instead of Markdown table. |
+| `--json-out FILE` | none | Write JSON record to a file (`-` rejected; stdout keeps table). |
+| `--prompt-file FILE` | built-in | Deterministic prompt source (repeated if shorter than `--pp`). |
+
+Bench output reports prefill/decode mean (min-max) tok/s per depth and peak RAM (Linux `VmHWM`) and VRAM (driver used/total before teardown, approximate peak). `kl` reports median (primary), mean, p99, max, reference/candidate PPL and top-1 agreement. The saved reference format is documented in `src/klref.rs`.
 
 ## Terminal
 
@@ -491,6 +524,9 @@ only for the same triple, and the NVRTC version/architecture guards still apply.
 rename, so parallel processes cannot read a partial cubin.
 
 ## Server API
+
+Cancelled requests return `"type": "cancelled"` with an `"abort"` object (`boundary`, `reason`, `message`) in non-stream JSON and as the final stream error event; usage log `finish` is `"abort"`. See [SERVER.md](SERVER.md).
+
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \

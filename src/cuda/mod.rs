@@ -15,6 +15,8 @@ use std::time::{Duration, SystemTime};
 
 mod host_share;
 mod nvrtc;
+pub mod exl3;
+pub use exl3::Exl3CudaBackend;
 
 pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;

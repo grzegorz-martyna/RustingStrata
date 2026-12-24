@@ -1,0 +1,33 @@
+# RustingStrata server via docker compose. The image uses an exec-form entrypoint, so `docker compose stop`
+# sends SIGTERM straight to the binary: it fires the shared cancellation token (src/cancel.rs), in-flight
+# requests stop at token/chunk boundaries (disclosed in logs and stream-end metadata), and the process exits
+# within `stop_grace_period`. docs/SERVER.md has the full notes.
+#
+#   docker compose up -d          # start
+#   docker compose logs -f        # watch
+#   docker compose stop           # graceful SIGTERM shutdown
+services:
+  rustingstrata:
+    build: .
+    image: rustingstrata
+    ports:
+      - "8080:8080"
+    volumes:
+      - strata-cache:/cache
+      - ${STRATA_MODELS_DIR:-./models}:/models
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    # SIGTERM -> cancellation token -> bounded stop at the next token/chunk boundary. 30s covers a
+    # long prefill chunk; raise it for very large --chunk values.
+    stop_grace_period: 30s
+    # GPU passthrough: needs the NVIDIA container toolkit (deploy.resources.reservations.devices below).
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  strata-cache:

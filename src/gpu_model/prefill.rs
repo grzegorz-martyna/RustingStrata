@@ -5,6 +5,7 @@
 use super::{Ffn, GpuModel, HcAt, Mixer};
 use anyhow::Context;
 use crate::backend::{BATCHED, Backend, Buf, GEMM_BM, MOE_GATE_X, SAME_X};
+use crate::cancel::{Boundary, CancellationToken};
 use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
@@ -320,7 +321,14 @@ impl GpuModel<'_> {
     /// `prefill`, calling `between` between two chunks (`serve --parallel` decodes the other slots there; it may
     /// make another slot current, and the prompt's slot is made current again after it).
     pub fn prefill_with(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>) -> anyhow::Result<Vec<f32>> {
-        let short = |s: &mut Self| { let r = s.step_all(tokens); crate::term::prefilled(tokens.len()); r };
+        self.prefill_with_cancel(tokens, between, &CancellationToken::new())
+    }
+
+    /// `prefill_with` with cancellation checked at every prefill chunk boundary (and token boundary on the short
+    /// step path). An aborted prompt returns [`crate::cancel::Cancelled`] and leaves the completed chunks' KV state
+    /// in place for the prefix cache / next request cleanup.
+    pub fn prefill_with_cancel(&mut self, tokens: &[u32], between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken) -> anyhow::Result<Vec<f32>> {
+        let short = |s: &mut Self| { let r = s.step_all_cancel(tokens, cancel); crate::term::prefilled(tokens.len()); r };
         if self.pf_missing() {
             if let Some((min, _)) = self.pf_chunk_bounds() {
                 if let Err(e) = self.pf_set(min) { crate::say!("prefill buffer: {e:#}; the prompt goes through the decode step"); }
@@ -357,14 +365,18 @@ impl GpuModel<'_> {
             }
             pre
         });
+        cancel.check(Boundary::Chunk)?;
         if self.pipe_ok(every, nchunks) {
-            self.prefill_pipelined(tokens, chunk)?;
+            self.prefill_pipelined(tokens, chunk, cancel)?;
+            cancel.check(Boundary::Chunk)?;
         } else {
             for (i, ch) in tokens.chunks(chunk).enumerate() {
+                cancel.check(Boundary::Chunk)?;
                 if i > 0 { let cur = self.cur; between(self)?; self.use_slot(cur); }
                 self.kv_room(ch.len())?;
                 self.prefill_chunk(ch, None, None)?;
                 crate::term::prefilled(ch.len());
+                cancel.check(Boundary::Chunk)?;
                 if every > 0 && (i + 1) % every == 0 && i + 1 < nchunks { self.adapt_experts()?; }
             }
         }
@@ -398,7 +410,7 @@ impl GpuModel<'_> {
     /// as soon as it has handed chunk k to the next part, so the devices compute different chunks at the same time
     /// instead of taking turns. Each part reads only its own layers' state (KV, recurrent state) from the chunks
     /// before, and it takes the chunks in order, so the result is the same as the sequential loop's.
-    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize) -> anyhow::Result<()> {
+    fn prefill_pipelined(&mut self, tokens: &[u32], chunk: usize, cancel: &CancellationToken) -> anyhow::Result<()> {
         use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
         type Hand = (usize, HandOut);
         type Pool = Box<dyn crate::backend::SharedHost>;
@@ -452,9 +464,11 @@ impl GpuModel<'_> {
                 let tx = txs.get_mut(i + 1).and_then(Option::take);
                 let back = pools[i].0.take();
                 let free = frees.get_mut(i + 1).and_then(Option::take);
+                let cancel = cancel.clone();
                 handles.push(sc.spawn(move || -> anyhow::Result<Option<(usize, Receiver<Pool>)>> {
                     let mut rx = rx.into_iter();
                     loop {
+                        cancel.check(Boundary::Chunk)?;
                         let tw = std::time::Instant::now();
                         let Some((ci, mut hin)) = rx.next() else { break };
                         pf_prof::add_wait(tw.elapsed().as_secs_f64(), 0.0);
@@ -476,17 +490,20 @@ impl GpuModel<'_> {
                         // the upload, so that upload is done here too; only the last part needed the `sync` above.
                         if let (Some(b), Some(back)) = (hin.buf.take(), &back) { let _ = back.send(b); }
                         if !go { break; }
+                        cancel.check(Boundary::Chunk)?;
                     }
                     Ok(free.map(|f| (i + 1, f)))
                 }));
             }
             let mut r = Ok(());
             for (ci, ch) in tokens.chunks(chunk).enumerate() {
+                if let Err(e) = cancel.check(Boundary::Chunk) { r = Err(e); break; }
                 match send_chunk(|out| self.prefill_chunk_to(ch, None, None, Some(out)), ci, head_free.as_ref(), &head_tx) {
                     Err(e) => { r = Err(e); break; }
                     Ok(false) => break,
                     Ok(true) => {}
                 }
+                if let Err(e) = cancel.check(Boundary::Chunk) { r = Err(e); break; }
             }
             drop(head_tx);
             if let Some(f) = head_free { leftovers.push((0, f)); }
@@ -582,12 +599,19 @@ impl GpuModel<'_> {
     /// `prefill_cached` with `prefill_with`'s `between`.
     pub fn prefill_cached_with(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
         -> anyhow::Result<(Vec<f32>, usize)> {
-        let r = self.prefill_cached_body(tokens, sys, keep, between);
+        self.prefill_cached_with_cancel(tokens, sys, keep, between, &CancellationToken::new())
+    }
+
+    /// `prefill_cached_with` with cancellation checked at every prefill chunk boundary. A cancelled prefill returns
+    /// [`crate::cancel::Cancelled`]; its slot state is left for `reset`/prefix reuse, not saved as a complete reply.
+    pub fn prefill_cached_with_cancel(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken)
+        -> anyhow::Result<(Vec<f32>, usize)> {
+        let r = self.prefill_cached_body(tokens, sys, keep, between, cancel);
         if r.is_err() { let _ = self.pf_end(); }
         r
     }
 
-    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>)
+    fn prefill_cached_body(&mut self, tokens: &[u32], sys: usize, keep: usize, between: &mut dyn FnMut(&mut Self) -> anyhow::Result<()>, cancel: &CancellationToken)
         -> anyhow::Result<(Vec<f32>, usize)> {
         anyhow::ensure!(sys <= keep && keep < tokens.len(), "prefill_cached: sys {sys}, keep {keep} of {} tokens", tokens.len());
         self.drafts_back()?;
@@ -596,19 +620,19 @@ impl GpuModel<'_> {
         let reused = self.cache_begin(tokens, keep)?;
         crate::term::reused(reused);
         if sys > reused {
-            self.prefill_with(&tokens[reused..sys], between)?;
+            self.prefill_with_cancel(&tokens[reused..sys], between, cancel)?;
             self.stash(&tokens[..sys])?;
         }
         let from = reused.max(sys);
         if keep > from {
-            self.prefill_with(&tokens[from..keep], between)?;
+            self.prefill_with_cancel(&tokens[from..keep], between, cancel)?;
             self.save_state()?;
             (self.saved_ids, self.saved_owner) = (tokens[..keep].to_vec(), self.owner);
             if let Err(e) = self.sync_saved_to_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
             }
         }
-        let logits = self.prefill_with(&tokens[keep..], between)?;
+        let logits = self.prefill_with_cancel(&tokens[keep..], between, cancel)?;
         let resting = self.pf_end().unwrap_or_else(|e| { crate::say!("prefill buffer: {e:#}; the reply runs with the buffer it has"); false });
         if resting { if let Err(e) = self.adapt_experts() { crate::say!("prefill buffer: {e:#}; the experts stay where they are"); } }
         self.ext_draft_sync_prompt(tokens)?;
@@ -743,7 +767,7 @@ impl GpuModel<'_> {
         Ok(out.into_iter().zip(reused).map(|((_, l), n)| (l, n)).collect())
     }
 
-    fn step_all(&mut self, tokens: &[u32]) -> anyhow::Result<Vec<f32>> {
+    fn step_all_cancel(&mut self, tokens: &[u32], cancel: &CancellationToken) -> anyhow::Result<Vec<f32>> {
         let mut logits = Vec::new();
         // Hyper-connection / mHC models: TMAX tokens per forward (prompts too short for the chunked GEMM prefill).
         if self.m.cfg.hc_n > 0 || self.m.cfg.mhc_streams > 0 {
@@ -751,18 +775,22 @@ impl GpuModel<'_> {
             // start (as below), then the rows of the chunk.
             let mut last = 0;
             for ch in tokens.chunks(self.tmax()) {
+                cancel.check(Boundary::Chunk)?;
                 let fill = self.mtp_synced();
                 if fill && self.pos > 0 { let r = self.row_ptr(last); self.mtp_run(&ch[..1], r, false)?; }
                 logits = self.verify(ch)?.pop().unwrap();
                 if fill && ch.len() > 1 { let r = self.row_ptr(0); self.mtp_run(&ch[1..], r, false)?; }
                 last = ch.len() - 1;
+                cancel.check(Boundary::Chunk)?;
             }
             return Ok(logits);
         }
         for &t in tokens {
+            cancel.check(Boundary::Token)?;
             // The draft head's entry for `t` pairs it with the hidden state of the token before (row 0 of `x`).
             if self.pos > 0 && self.mtp_synced() { let r = self.row_ptr(0); self.mtp_run(&[t], r, false)?; }
             logits = self.step(t)?;
+            cancel.check(Boundary::Token)?;
         }
         Ok(logits)
     }
