@@ -5,7 +5,7 @@ Two subsystems are implemented as library modules with tests and explicit seams:
 | Subsystem | Source | Status |
 |---|---|---|
 | KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. The live `serve` cache still selects legacy cache formats with `--kv`/`--k`/`--v`. |
-| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI. Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` layout. The live GGUF engine loader remains GGUF-only. |
+| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI. Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` and local Qwen4 `3.17bpw` layouts. The live GGUF engine loader remains GGUF-only. |
 
 ## KVarN
 
@@ -42,6 +42,7 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 | Aux dtypes | `suh`/`svh`/`bias` accept F16, BF16 and F32; marker tensors (`.mul1`/`.mcg`) accept integer metadata including uint32/packed words |
 | Sidecars | Standardized EXL3-KFC files discovered beside shards even when omitted from the index: `model-mtp-exl3.safetensors` (MTP), `model-vision-exl3.safetensors` (vision), `ngram_embedding.safetensors` (n-gram/PLE); exposed via `TensorStore::sidecars()` / `Exl3Model::sidecars()` and inspect output |
 | N-gram sidecar | `format=exl3_ngram_trellis` files (`K`, `codebook`, `row_dim`, `rows`, `shard_rows`, `shard_N.trellis`, `head_bias`, `head_offsets`, `head_vocab_sizes`, `layer_multipliers`) are parsed by `Exl3Model::ngram_embedding()`; table shards are excluded from linear-module discovery and their actual header/byte totals are reported in inspect output and counted as host aux RAM |
+| Token embeddings | 2-D `<key>.trellis` + `<key>.signs` ring-codec tables (`mul1` only, `GROUP_DIM=256`, `row_words = groups * (1 + 256*K/16)`, K derived as integer/half-bit 1..8) are validated against `tensor_storage`, excluded from linear module discovery, reported separately by `Exl3Model::token_embedding()` / inspect (`token_embedding`), and counted in host aux RAM |
 | Padded PLE | `per_layer_token_embd.weight` shape is always read from the safetensors header, never allocated from `config.json`; `Exl3Model::ple_table()` reports actual vs declared shape and padding |
 | Rates | All `K = 1..8` bits; half-bit `K + 0.5` (`1.5/2.5/3.5`) via `k_rate = 2*K` in ragged tables or JSON objects |
 | Codebooks | `3inst`, `mcg`, `mul1`, bit-exact procedural decode/LUT; half-bit requires `mul1` |
@@ -53,4 +54,4 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 
 Honest memory report: `Exl3Model::plan_residency` and `rustingstrata exl3` print weights, codebook LUTs, aux tables, host workspace, device weights, device workspace, device overhead, total RAM and total/budget VRAM. Mixed-K reporting compares actual ragged bytes against max-width padded bytes.
 
-Caveat: CUDA kernel execution and real-weight numeric parity are not verified here (no GPU/CUDA runtime; only real checkpoint headers/metadata were available, exercised via a sparse header-only fixture). CPU reference paths, schema/header handling, inspect/smoke mechanics and unit tests are verified.
+Caveat: CUDA kernel execution and real-weight numeric parity are not verified here (no GPU/CUDA runtime). CPU reference paths, schema/header handling, inspect/smoke mechanics and unit tests are verified against the local Qwen4 `3.17bpw` headers and CLI smoke path. Token-embedding (and n-gram) ring-codec tables are parsed/validated/reported only: lookup/dequant forward is not implemented or wired into the engine.

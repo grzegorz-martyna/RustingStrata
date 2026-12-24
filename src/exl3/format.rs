@@ -465,6 +465,22 @@ impl Exl3Manifest {
         }
         Ok(())
     }
+
+    /// Validate recorded `stored_tensors` shapes for a token-embedding ring-codec table (`trellis` + `signs`).
+    pub fn check_token_embedding(&self, key: &str, trellis_shape: &[usize; 2], signs_shape: &[usize; 2]) -> Result<()> {
+        let Some(desc) = self.tensor_storage.get(key) else { return Ok(()) };
+        if let Some(shape) = stored_tensor_shape(desc, key, "trellis") {
+            if !shape.is_empty() && shape.as_slice() != trellis_shape {
+                bail!("manifest tensor_storage[{key}] trellis shape {shape:?} != safetensors {trellis_shape:?}");
+            }
+        }
+        if let Some(shape) = stored_tensor_shape(desc, key, "signs") {
+            if !shape.is_empty() && shape.as_slice() != signs_shape {
+                bail!("manifest tensor_storage[{key}] signs shape {shape:?} != safetensors {signs_shape:?}");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Look up a stored tensor shape by full EXL3 tensor name (`<key>.<suffix>`) or bare suffix.

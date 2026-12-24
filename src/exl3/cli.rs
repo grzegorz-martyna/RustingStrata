@@ -11,7 +11,8 @@ use crate::exl3::backend::{
 use crate::exl3::codebook::{Codebook, LUT_BYTES};
 use crate::exl3::format::{Exl3Manifest, RAGGED_MANIFEST_KEYS, RaggedExperts, ragged_experts_for_layer};
 use crate::exl3::runtime::{
-    Exl3Linear, Exl3Model, MemoryReport, NgramEmbedding, OpenOptions, PleTable, Placement, inspect_linear,
+    Exl3Linear, Exl3Model, MemoryReport, NgramEmbedding, OpenOptions, PleTable, Placement, TokenEmbedding,
+    inspect_linear,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -147,6 +148,8 @@ pub struct InspectReport {
     pub ple: Option<PleTable>,
     /// EXL3-KFC offloaded n-gram/PLE sidecar metadata when present (`format=exl3_ngram_trellis`).
     pub ngram: Option<NgramEmbedding>,
+    /// Token-embedding ring-codec table (`embed_tokens.trellis` + `.signs`) when present.
+    pub token_embedding: Option<TokenEmbedding>,
     pub memory: MemoryReport,
     pub summary: String,
     pub smoke: Vec<SmokeReport>,
@@ -350,6 +353,7 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         .collect();
     let ple = model.ple_table()?;
     let ngram = model.ngram_embedding()?;
+    let token_embedding = model.token_embedding().cloned();
     Ok(InspectReport {
         model: model.root.display().to_string(),
         backend: opts.backend.name().to_string(),
@@ -366,6 +370,7 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         sidecars,
         ple,
         ngram,
+        token_embedding,
         summary: memory.summary(),
         memory,
         smoke: Vec::new(),
@@ -599,6 +604,15 @@ fn write_human(report: &InspectReport, opts: &InspectOptions, out: &mut dyn Writ
             p.shape, p.nbytes, p.declared_shape, p.padded_beyond_config,
         )?;
     }
+    if let Some(e) = &report.token_embedding {
+        writeln!(
+            out,
+            "token embedding: {} K={} codebook={} vocab={} row_words={} groups={} group_dim={} hidden={} trellis={} B ({:?}, {:.2} MiB) signs={} B ({:?}) total={:.2} MiB",
+            e.key, e.k_rate.as_f32(), e.codebook.name(), e.vocab_size, e.row_words, e.groups,
+            e.group_dim, e.hidden_dim, e.trellis_bytes, e.trellis_dtype, mib(e.trellis_bytes),
+            e.signs_bytes, e.signs_dtype, mib(e.total_bytes),
+        )?;
+    }
     if let Some(n) = &report.ngram {
         let rows_note = match n.declared_rows {
             Some(d) if d != n.rows => format!("{d} (header sum {})", n.rows),
@@ -726,6 +740,23 @@ fn report_json(r: &InspectReport) -> Value {
             "nbytes": p.nbytes,
             "declared_shape": p.declared_shape,
             "padded_beyond_config": p.padded_beyond_config,
+        })),
+        "token_embedding": r.token_embedding.as_ref().map(|e| json!({
+            "key": e.key,
+            "trellis_name": e.trellis_name,
+            "signs_name": e.signs_name,
+            "vocab_size": e.vocab_size,
+            "row_words": e.row_words,
+            "groups": e.groups,
+            "group_dim": e.group_dim,
+            "hidden_dim": e.hidden_dim,
+            "k_bits": e.k_rate.as_f32(),
+            "codebook": e.codebook.name(),
+            "trellis_dtype": format!("{:?}", e.trellis_dtype),
+            "signs_dtype": format!("{:?}", e.signs_dtype),
+            "trellis_bytes": e.trellis_bytes,
+            "signs_bytes": e.signs_bytes,
+            "total_bytes": e.total_bytes,
         })),
         "ngram": r.ngram.as_ref().map(|n| json!({
             "path": n.path.display().to_string(),
@@ -879,6 +910,18 @@ mod tests {
             .map(|(n, d, s, b)| (n.as_str(), d.clone(), s.clone(), b.clone())).collect();
         let shard = dir.join(format!("shard-{}.safetensors", key.replace('.', "_")));
         write_safetensors(&shard, &refs);
+    }
+
+    fn add_token_embedding(dir: &Path, key: &str, vocab: usize, groups: usize, rate: KRate) -> (usize, usize) {
+        let group_dim = crate::exl3::runtime::TOKEN_EMBEDDING_GROUP_DIM;
+        let row_words = groups * (1 + group_dim * rate.x2() as usize / 32);
+        let trellis = format!("{key}.trellis");
+        let signs = format!("{key}.signs");
+        write_safetensors(&dir.join("embed-cli.safetensors"), &[
+            (&trellis, Dtype::I16, vec![vocab, row_words], vec![0u8; vocab * row_words * 2]),
+            (&signs, Dtype::F16, vec![groups, group_dim], vec![0u8; groups * group_dim * 2]),
+        ]);
+        (row_words, group_dim)
     }
 
     fn write_manifest(dir: &Path, ragged: Option<Value>) {
@@ -1039,6 +1082,72 @@ mod tests {
             let err = execute(&cli, &mut Vec::new()).unwrap_err().to_string();
             assert!(err.contains("CUDA unavailable"), "{err}");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inspect_reports_token_embedding_and_excludes_it_from_smoke() {
+        let dir = temp_dir("token-embedding");
+        write_manifest(&dir, None);
+        let linear_key = "model.layers.0.self_attn.q_proj";
+        add_linear(&dir, linear_key, KRate::new(4, false).unwrap(), Codebook::Mul1);
+        let emb_key = "model.language_model.embed_tokens";
+        let rate = KRate::new(2, false).unwrap();
+        let (vocab, groups) = (4usize, 2usize);
+        let (row_words, group_dim) = add_token_embedding(&dir, emb_key, vocab, groups, rate);
+        let opts = InspectOptions {
+            backend: Exl3BackendKind::Cpu,
+            json: true,
+            smoke: true,
+            smoke_rows: 2,
+            ..InspectOptions::default()
+        };
+        let cli = CliOptions { model: dir.clone(), inspect: opts };
+        let mut out = Vec::new();
+        let report = execute(&cli, &mut out).unwrap();
+        assert_eq!(report.modules.len(), 1);
+        // Default smoke selection only considers linear modules, never the token-embedding table.
+        assert_eq!(report.smoke.len(), 1);
+        assert_eq!(report.smoke[0].key, linear_key);
+        assert!(report.smoke[0].passed && report.smoke[0].finite);
+        let e = report.token_embedding.as_ref().expect("token embedding metadata");
+        assert_eq!(e.key, emb_key);
+        assert_eq!(e.vocab_size, vocab);
+        assert_eq!(e.row_words, row_words);
+        assert_eq!(e.groups, groups);
+        assert_eq!(e.group_dim, group_dim);
+        assert_eq!(e.hidden_dim, groups * group_dim);
+        assert_eq!(e.k_rate, rate);
+        assert_eq!(e.codebook, Codebook::Mul1);
+        assert_eq!(e.total_bytes, vocab * row_words * 2 + groups * group_dim * 2);
+        assert!(report.memory.host_aux_bytes >= e.total_bytes);
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["token_embedding"]["key"], emb_key);
+        assert_eq!(parsed["token_embedding"]["vocab_size"], vocab);
+        assert_eq!(parsed["token_embedding"]["row_words"], row_words);
+        assert_eq!(parsed["token_embedding"]["groups"], groups);
+        assert_eq!(parsed["token_embedding"]["group_dim"], group_dim);
+        assert_eq!(parsed["token_embedding"]["hidden_dim"], groups * group_dim);
+        assert_eq!(parsed["token_embedding"]["k_bits"], 2.0);
+        assert_eq!(parsed["token_embedding"]["codebook"], "mul1");
+        assert_eq!(parsed["token_embedding"]["total_bytes"], json!(e.total_bytes));
+
+        // Human output reports the embedding separately from linear modules.
+        let cli = CliOptions {
+            model: dir.clone(),
+            inspect: InspectOptions {
+                backend: Exl3BackendKind::Cpu,
+                modules: vec![linear_key.into()],
+                smoke: true,
+                ..InspectOptions::default()
+            },
+        };
+        let mut out = Vec::new();
+        execute(&cli, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("token embedding:"), "{text}");
+        assert!(text.contains(emb_key), "{text}");
+        assert!(text.contains("K=2 codebook=mul1"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

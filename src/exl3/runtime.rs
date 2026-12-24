@@ -566,6 +566,111 @@ impl MemoryReport {
     }
 }
 
+/// Fixed group width for token-embedding ring-codec tables (`GROUP_DIM = 256` in EXL3 docs).
+pub const TOKEN_EMBEDDING_GROUP_DIM: usize = 256;
+
+/// Header-derived metadata of a token-embedding ring-codec table (`<key>.trellis` + `<key>.signs`).
+/// Token embeddings use the separate `mul1` ring codec (one fp16 scale word + `group_dim * K / 16` LSB-first
+/// packed words per group), not 3-D linear tiles, so they are excluded from linear module discovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenEmbedding {
+    pub key: String,
+    pub trellis_name: String,
+    pub signs_name: String,
+    pub vocab_size: usize,
+    pub row_words: usize,
+    pub groups: usize,
+    pub group_dim: usize,
+    pub hidden_dim: usize,
+    pub k_rate: KRate,
+    pub codebook: Codebook,
+    pub trellis_dtype: Dtype,
+    pub signs_dtype: Dtype,
+    pub trellis_bytes: usize,
+    pub signs_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Inspect a 2-D token-embedding `.trellis` table and its companion `.signs` header without decoding payloads.
+pub fn inspect_token_embedding(store: &TensorStore, key: &str) -> Result<TokenEmbedding> {
+    let trellis_name = format!("{key}.trellis");
+    let signs_name = format!("{key}.signs");
+    let trellis = store.info(&trellis_name)
+        .ok_or_else(|| anyhow::anyhow!("missing EXL3 tensor {trellis_name}"))?;
+    if trellis.dtype != Dtype::I16 && trellis.dtype != Dtype::U16 {
+        bail!("{trellis_name}: token embedding trellis must be I16/U16, got {:?}", trellis.dtype);
+    }
+    if trellis.shape.len() != 2 {
+        bail!("{trellis_name}: token embedding trellis must be 2-D [vocab, row_words], got {:?}", trellis.shape);
+    }
+    let (vocab_size, row_words) = (trellis.shape[0], trellis.shape[1]);
+    if vocab_size == 0 || row_words == 0 {
+        bail!("{trellis_name}: token embedding trellis dimensions must be non-zero, got {:?}", trellis.shape);
+    }
+    let signs = store.info(&signs_name).ok_or_else(|| anyhow::anyhow!(
+        "{trellis_name}: missing companion token embedding signs tensor {signs_name}"
+    ))?;
+    match signs.dtype {
+        Dtype::F16 | Dtype::BF16 | Dtype::F32 => {}
+        ref other => bail!("{signs_name}: expected F16/BF16/F32, got {other:?}"),
+    }
+    if signs.shape.len() != 2 {
+        bail!("{signs_name}: token embedding signs must be 2-D [groups, group_dim], got {:?}", signs.shape);
+    }
+    let (groups, group_dim) = (signs.shape[0], signs.shape[1]);
+    if groups == 0 {
+        bail!("{signs_name}: token embedding groups must be > 0");
+    }
+    if group_dim != TOKEN_EMBEDDING_GROUP_DIM {
+        bail!(
+            "{signs_name}: token embedding group_dim {group_dim} unsupported (expected {TOKEN_EMBEDDING_GROUP_DIM})"
+        );
+    }
+    let hidden_dim = groups.checked_mul(group_dim)
+        .ok_or_else(|| anyhow::anyhow!("{signs_name}: token embedding hidden dimension overflow"))?;
+    if row_words % groups != 0 {
+        bail!("{trellis_name}: row_words {row_words} not divisible by groups {groups} from {signs_name}");
+    }
+    let group_words = row_words / groups;
+    if group_words < 2 {
+        bail!("{trellis_name}: group_words {group_words} must include a scale word plus payload words");
+    }
+    let payload_words = group_words - 1;
+    let x2_numer = payload_words.checked_mul(32)
+        .ok_or_else(|| anyhow::anyhow!("{trellis_name}: token embedding rate overflow"))?;
+    if x2_numer % group_dim != 0 {
+        bail!(
+            "{trellis_name}: row_words {row_words} does not encode an integer or half-integer K for group_dim {group_dim}"
+        );
+    }
+    let x2 = u32::try_from(x2_numer / group_dim)
+        .map_err(|_| anyhow::anyhow!("{trellis_name}: token embedding rate out of range"))?;
+    let k_rate = KRate::from_x2(x2).ok_or_else(|| anyhow::anyhow!(
+        "{trellis_name}: token embedding group_words {group_words} imply unsupported K rate (x2={x2}, expected 1..8 bits or 1.5/2.5/3.5)"
+    ))?;
+    let codebook = Codebook::Mul1;
+    k_rate.require_codebook(codebook)?;
+    let trellis_bytes = trellis.nbytes();
+    let signs_bytes = signs.nbytes();
+    Ok(TokenEmbedding {
+        key: key.to_string(),
+        trellis_name,
+        signs_name,
+        vocab_size,
+        row_words,
+        groups,
+        group_dim,
+        hidden_dim,
+        k_rate,
+        codebook,
+        trellis_dtype: trellis.dtype.clone(),
+        signs_dtype: signs.dtype.clone(),
+        trellis_bytes,
+        signs_bytes,
+        total_bytes: trellis_bytes.saturating_add(signs_bytes),
+    })
+}
+
 /// An EXL3 checkpoint opened from a directory or single shard: manifest validation plus on-demand module loading,
 /// mixed-K expert tables and residency accounting.
 pub struct Exl3Model {
@@ -576,6 +681,8 @@ pub struct Exl3Model {
     pub linear_keys: Vec<String>,
     /// Distinct codebooks observed across module headers (for codebook LUT accounting).
     pub codebooks_used: HashSet<u8>,
+    /// Token-embedding ring-codec table (`embed_tokens.trellis` + `.signs`) when present.
+    pub token_embedding: Option<TokenEmbedding>,
 }
 
 impl Exl3Model {
@@ -595,9 +702,22 @@ impl Exl3Model {
         };
         let mut linear_keys = Vec::new();
         let mut codebooks_used = HashSet::new();
+        let mut token_embedding = None;
         for name in store.names() {
             if store.is_ngram_tensor(name) { continue; }
             if let Some(key) = name.strip_suffix(".trellis") {
+                let is_2d = store.info(name).is_some_and(|info| info.shape.len() == 2);
+                if is_2d {
+                    let emb = inspect_token_embedding(&store, key)
+                        .with_context(|| format!("inspecting token embedding {key}"))?;
+                    manifest.check_token_embedding(key, &[emb.vocab_size, emb.row_words], &[emb.groups, emb.group_dim])
+                        .with_context(|| format!("validating token embedding {key}"))?;
+                    if token_embedding.is_some() {
+                        bail!("{}: multiple token embedding tables found (second: {key})", root.display());
+                    }
+                    token_embedding = Some(emb);
+                    continue;
+                }
                 let meta = inspect_linear(&store, key).with_context(|| format!("inspecting {key}"))?;
                 manifest.check_module(key, &meta.trellis_shape, meta.codebook, meta.rate)?;
                 manifest.check_module_scales(key, meta.k, meta.n, meta.has_bias)?;
@@ -609,8 +729,11 @@ impl Exl3Model {
             bail!("{}: no EXL3 .trellis tensors found", root.display());
         }
         linear_keys.sort();
-        Ok(Self { root, manifest, store, linear_keys, codebooks_used })
+        Ok(Self { root, manifest, store, linear_keys, codebooks_used, token_embedding })
     }
+
+    /// Header-derived metadata for the token-embedding ring-codec table when present.
+    pub fn token_embedding(&self) -> Option<&TokenEmbedding> { self.token_embedding.as_ref() }
 
     pub fn linear(&self, key: &str) -> Result<Exl3Linear> {
         Exl3Linear::from_store(&self.store, key)
@@ -897,10 +1020,12 @@ impl Exl3Model {
         let ple_bytes = self.ple_table().ok().flatten()
             .filter(|p| ngram_path != self.store.shard_path(&p.name))
             .map_or(0, |p| p.nbytes);
+        let embedding_bytes = self.token_embedding.as_ref().map_or(0, |e| e.total_bytes);
         let host_aux_bytes = metadata_bytes
             .saturating_add(ragged_bytes)
             .saturating_add(ngram_bytes)
-            .saturating_add(ple_bytes);
+            .saturating_add(ple_bytes)
+            .saturating_add(embedding_bytes);
         let host_weights_bytes = mgr.host_bytes();
         let device_weights_bytes = mgr.device_bytes();
         let host_workspace_bytes = opts.host_workspace_bytes;
@@ -1413,6 +1538,137 @@ mod tests {
         assert!(plain_model.ple_table().unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&plain).ok();
+    }
+
+    fn synthetic_token_embedding(
+        dir: &Path,
+        key: &str,
+        vocab: usize,
+        groups: usize,
+        rate: KRate,
+    ) -> (usize, usize) {
+        let group_dim = TOKEN_EMBEDDING_GROUP_DIM;
+        let row_words = groups * (1 + group_dim * rate.x2() as usize / 32);
+        let trellis = vec![0u8; vocab * row_words * 2];
+        let signs = f16_bytes(&vec![1.0f32; groups * group_dim]);
+        let owned = vec![
+            (format!("{key}.trellis"), Dtype::I16, vec![vocab, row_words], trellis),
+            (format!("{key}.signs"), Dtype::F16, vec![groups, group_dim], signs),
+        ];
+        let refs: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = owned.iter()
+            .map(|(n, d, s, b)| (n.as_str(), d.clone(), s.clone(), b.clone()))
+            .collect();
+        write_safetensors_mode(&dir.join("embed.safetensors"), &refs);
+        (row_words, group_dim)
+    }
+
+    #[test]
+    fn token_embedding_ring_table_is_excluded_parsed_and_counted() {
+        let dir = temp_dir("embedding");
+        let linear_key = "model.layers.0.self_attn.q_proj";
+        synthetic_linear(&dir, linear_key, KRate::new(4, false).unwrap(), Codebook::Mul1);
+        let emb_key = "model.language_model.embed_tokens";
+        let rate = KRate::new(6, false).unwrap();
+        let (vocab, groups) = (4usize, 2usize);
+        let (row_words, group_dim) = synthetic_token_embedding(&dir, emb_key, vocab, groups, rate);
+        let mut manifest = serde_json::json!({
+            "quant_method": "exl3",
+            "version": "1.6.9",
+            "bits": 3.17,
+            "codebook": "mul1",
+            "tensor_storage": {},
+        });
+        manifest["tensor_storage"][emb_key] = serde_json::json!({
+            "stored_tensors": {
+                format!("{emb_key}.trellis"): { "shape": [vocab, row_words] },
+                format!("{emb_key}.signs"): { "shape": [groups, group_dim] },
+            }
+        });
+        std::fs::write(dir.join("quantization_config.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+
+        let model = Exl3Model::open(&dir).unwrap();
+        assert_eq!(model.linear_keys, vec![linear_key.to_string()]);
+        let emb = model.token_embedding().expect("token embedding metadata");
+        assert_eq!(emb.key, emb_key);
+        assert_eq!(emb.trellis_name, format!("{emb_key}.trellis"));
+        assert_eq!(emb.signs_name, format!("{emb_key}.signs"));
+        assert_eq!(emb.vocab_size, vocab);
+        assert_eq!(emb.row_words, row_words);
+        assert_eq!(emb.groups, groups);
+        assert_eq!(emb.group_dim, group_dim);
+        assert_eq!(emb.hidden_dim, groups * group_dim);
+        assert_eq!(emb.k_rate, rate);
+        assert_eq!(emb.codebook, Codebook::Mul1);
+        assert_eq!(emb.trellis_dtype, Dtype::I16);
+        assert_eq!(emb.signs_dtype, Dtype::F16);
+        assert_eq!(emb.trellis_bytes, vocab * row_words * 2);
+        assert_eq!(emb.signs_bytes, groups * group_dim * 2);
+        assert_eq!(emb.total_bytes, emb.trellis_bytes + emb.signs_bytes);
+        let manifest_bytes = std::fs::metadata(dir.join("quantization_config.json")).unwrap().len() as usize;
+        let (_, report) = model.plan_residency(&OpenOptions::default()).unwrap();
+        assert!(report.host_aux_bytes >= emb.total_bytes + manifest_bytes);
+
+        // Manifest stored_tensors shapes are validated against headers.
+        manifest["tensor_storage"][emb_key]["stored_tensors"][format!("{emb_key}.signs")]["shape"] =
+            serde_json::json!([groups, group_dim / 2]);
+        std::fs::write(dir.join("quantization_config.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let err = Exl3Model::open(&dir).err().expect("shape mismatch rejected");
+        let err = format!("{err:#}");
+        assert!(err.contains("signs shape"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn token_embedding_rejects_missing_signs_and_unsupported_layouts() {
+        let dir = temp_dir("embedbad");
+        write_manifest(&dir, "mul1", None);
+        synthetic_linear(&dir, "model.layers.0.self_attn.q_proj", KRate::new(4, false).unwrap(), Codebook::Mul1);
+        let bad = dir.join("bad-embed.safetensors");
+        let key = "model.language_model.embed_tokens";
+        let err_of = |dir: &Path| {
+            let err = Exl3Model::open(dir).err().expect("bad embedding must fail");
+            format!("{err:#}")
+        };
+
+        // 2-D trellis without the companion signs tensor.
+        write_safetensors_mode(&bad, &[
+            (&format!("{key}.trellis"), Dtype::I16, vec![2, 33], vec![0u8; 2 * 33 * 2]),
+        ]);
+        let err = err_of(&dir);
+        assert!(err.contains("signs"), "{err}");
+
+        // Unsupported group width.
+        write_safetensors_mode(&bad, &[
+            (&format!("{key}.trellis"), Dtype::I16, vec![2, 33], vec![0u8; 2 * 33 * 2]),
+            (&format!("{key}.signs"), Dtype::F16, vec![1, 128], vec![0u8; 128 * 2]),
+        ]);
+        let err = err_of(&dir);
+        assert!(err.contains("group_dim 128"), "{err}");
+
+        // Row words that do not encode an integer/half-integer K.
+        write_safetensors_mode(&bad, &[
+            (&format!("{key}.trellis"), Dtype::I16, vec![2, 2], vec![0u8; 2 * 2 * 2]),
+            (&format!("{key}.signs"), Dtype::F16, vec![1, 256], vec![0u8; 256 * 2]),
+        ]);
+        let err = err_of(&dir);
+        assert!(err.contains("row_words"), "{err}");
+
+        // K above 8 bits.
+        write_safetensors_mode(&bad, &[
+            (&format!("{key}.trellis"), Dtype::I16, vec![2, 9 * 16 + 1], vec![0u8; 2 * (9 * 16 + 1) * 2]),
+            (&format!("{key}.signs"), Dtype::F16, vec![1, 256], vec![0u8; 256 * 2]),
+        ]);
+        let err = err_of(&dir);
+        assert!(err.contains("unsupported K rate"), "{err}");
+
+        // Wrong sign dtype.
+        write_safetensors_mode(&bad, &[
+            (&format!("{key}.trellis"), Dtype::I16, vec![2, 33], vec![0u8; 2 * 33 * 2]),
+            (&format!("{key}.signs"), Dtype::I16, vec![1, 256], vec![0u8; 256 * 2]),
+        ]);
+        let err = err_of(&dir);
+        assert!(err.contains("expected F16/BF16/F32"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

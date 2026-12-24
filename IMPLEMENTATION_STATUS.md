@@ -35,6 +35,13 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Inspect CLI human/JSON output reports `ngram` metadata and memory; tests cover full-name validation, histogram mixed-K detection, ngram exclusion/parsing/accounting and CLI reporting.
 - Sparse real-header fixture `exl3 --backend cpu --json --list` passed in ~5.6 s / 462 MiB peak RSS: 31,756 linear modules (incl. MTP), 34,974,728,192 params, 12.93 GB trellis, 123 ragged tables / 31,488 entries, mixed rates `[2, 2.5, 3, 3.5, 4, 5]` (actual 11.43 GB vs padded 17.25 GB), ngram 128 shards / 160,003,584 rows / 20.80 GB, host aux 20.84 GB, total RAM 34.10 GB. CPU smoke on a real-schema mixed-K expert module passed (zero-filled sparse payload; mechanical check only).
 
+## Qwen4 EXL3 token-embedding schema (2026-12-24)
+
+- Real Qwen4 checkpoints store `model.language_model.embed_tokens` as a 2-D ring-codec table (`trellis [248320, 776]` I16 + `signs [8, 256]` F16, `groups=8`, `group_dim=256`, `K=6` `mul1`, `row_words = 8 * (1 + 256*6/16) = 776`) rather than a 3-D EXL3 linear module.
+- `Exl3Model::open` now detects 2-D `.trellis` tables with `<key>.signs`, parses/validates the ring-codec layout (`inspect_token_embedding`, `TokenEmbedding`, `TOKEN_EMBEDDING_GROUP_DIM=256`), validates recorded `tensor_storage` trellis/signs shapes (`Exl3Manifest::check_token_embedding`), excludes the table from `linear_keys`, and counts its header bytes in `host_aux_bytes`.
+- Inspect CLI human and JSON output report `token_embedding` separately; default `--smoke` module selection only considers linear modules. Unsupported layouts (missing signs, non-256 group_dim, non-rate row_words, K > 8, wrong dtype) fail with clear errors.
+- New synthetic tests cover real 2-D embedding schema recognition/exclusion/memory/manifest validation and CLI reporting/smoke selection.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -46,7 +53,10 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - `cargo test --bin rustingstrata bench_tests` -> 8 passed.
 - `cargo test --test bench_script` -> 3 passed.
 - Spec reconciliation: `cargo check --all-targets` passes; `exl3::safetensors` 2 passed, `exl3::format` 5 passed, `exl3::runtime` 6 passed, CLI parser test passed.
-- Real-schema pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 36 passed (includes new format/runtime/CLI ngram tests); real sparse-header fixture inspect + CPU smoke passed as above.
+- Real-schema pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 39 passed (includes new token-embedding format/runtime/CLI tests); real sparse-header fixture inspect + CPU smoke passed as above.
+- Qwen4 token-embedding pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 39 passed. Release CLI on `/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw`:
+  - `exl3 --backend cpu --json`: opened 31,923 linear modules + 1 token embedding (excluded); embedding `248320x776` I16 + `[8,256]` F16, `K=6` `mul1`, `hidden=2048`, total 385,396,736 B; host aux 21,226,387,765 B; ~1.6 s / ~432 MiB RSS.
+  - `exl3 --backend cpu --smoke --smoke-rows 2`: exit 0, default smoke selected `model.language_model.layers.0.mlp.experts.0.down_proj`, CPU rows=2 values=4096 finite=true passed=true; ~1.5 s / ~422 MiB RSS.
 
 ## Remaining tasks / validation
 

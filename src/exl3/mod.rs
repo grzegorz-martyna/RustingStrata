@@ -24,7 +24,8 @@ pub use format::{
 };
 pub use runtime::{
     Exl3Linear, Exl3Model, MemoryReport, NgramEmbedding, NgramShardInfo, NgramTensorInfo, PLE_TENSOR,
-    Placement, PleTable, ResidencyManager,
+    Placement, PleTable, ResidencyManager, TOKEN_EMBEDDING_GROUP_DIM, TokenEmbedding,
+    inspect_token_embedding,
 };
 pub use safetensors::{
     Dtype, SIDECAR_MTP, SIDECAR_NGRAM, SIDECAR_VISION, SafeTensors, Sidecars, TensorInfo, TensorStore,
