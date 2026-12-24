@@ -9,6 +9,7 @@
 //!   units, i.e. `2 * K`; JSON objects accept `k_rate` in bits, e.g. `4` or `1.5`, or `k_rate_x2`).
 
 use crate::exl3::codebook::Codebook;
+use crate::exl3::safetensors::TensorStore;
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -271,6 +272,8 @@ pub struct Exl3Manifest {
     pub codebook: Option<Codebook>,
     pub tensor_storage: BTreeMap<String, TensorDescriptor>,
     pub ragged_experts: Option<RaggedExperts>,
+    /// True when the checkpoint declares EXL3_MIX (per-expert mixed integer/half-bit rates inside a layer).
+    pub exl3_mix: bool,
 }
 
 impl Exl3Manifest {
@@ -300,6 +303,50 @@ impl Exl3Manifest {
             bail!("{}: neither quantization_config.json nor config.json found", dir.display());
         };
         Self::from_value(raw, source_path)
+    }
+
+    /// Build a manifest from standardized quantization metadata stored in safetensors `__metadata__` headers
+    /// (used when a checkpoint omits `config.json`/`quantization_config.json`). Returns `None` when no EXL3
+    /// metadata is present.
+    pub fn from_safetensors_metadata(store: &TensorStore, source_path: Option<PathBuf>) -> Result<Option<Self>> {
+        let mut obj = serde_json::Map::new();
+        const KNOWN_KEYS: [&str; 15] = [
+            "quant_method", "version", "bits", "head_bits", "codebook", "tensor_storage",
+            "EXL3_MIX", "exl3_mix", "exl3_kfc", "kfc", "ragged_experts", "quant_format",
+            "format", "method", "exl3",
+        ];
+        for shard in store.shards() {
+            for (k, v) in shard.metadata() {
+                if k == "quantization_config" {
+                    if let Ok(val) = serde_json::from_str::<Value>(v) {
+                        if let Some(o) = val.as_object() {
+                            for (ik, iv) in o { obj.insert(ik.clone(), iv.clone()); }
+                        }
+                    }
+                    continue;
+                }
+                if !KNOWN_KEYS.contains(&k.as_str()) { continue; }
+                let val = serde_json::from_str::<Value>(v).unwrap_or_else(|_| Value::String(v.clone()));
+                if k == "exl3" {
+                    if let Some(o) = val.as_object() {
+                        for (ik, iv) in o { obj.insert(ik.clone(), iv.clone()); }
+                    } else if val.as_str().is_some_and(|s| s.to_ascii_lowercase().contains("mix")) {
+                        obj.insert("EXL3_MIX".into(), Value::Bool(true));
+                    }
+                    continue;
+                }
+                obj.insert(k.clone(), val);
+            }
+        }
+        if obj.is_empty() { return Ok(None); }
+        let has_exl3 = obj.get("quant_method").and_then(Value::as_str)
+                .is_some_and(|s| s.to_ascii_lowercase().contains("exl3"))
+            || obj.contains_key("EXL3_MIX") || obj.contains_key("exl3_mix")
+            || obj.contains_key("exl3_kfc") || obj.contains_key("kfc") || obj.contains_key("ragged_experts")
+            || obj.contains_key("tensor_storage");
+        if !has_exl3 { return Ok(None); }
+        obj.entry("quant_method".to_string()).or_insert_with(|| Value::String("exl3".into()));
+        Ok(Some(Self::from_value(Value::Object(obj), source_path)?))
     }
 
     pub fn from_value(raw: Value, source_path: Option<PathBuf>) -> Result<Self> {
@@ -348,7 +395,10 @@ impl Exl3Manifest {
             }
         }
         let ragged_experts = extract_ragged(obj)?;
-        Ok(Self { raw, source_path, version, bits, head_bits, codebook, tensor_storage, ragged_experts })
+        let exl3_mix = detect_exl3_mix(obj, ragged_experts.as_ref());
+        Ok(Self {
+            raw, source_path, version, bits, head_bits, codebook, tensor_storage, ragged_experts, exl3_mix,
+        })
     }
 
     /// Validate a module's recorded shape/marker metadata against what was found in safetensors.
@@ -377,38 +427,60 @@ impl Exl3Manifest {
     }
 }
 
+/// Manifest keys that may carry an EXL3_MIX / EXL3-KFC ragged expert table (checked in priority order).
+pub const RAGGED_MANIFEST_KEYS: [&str; 5] = ["EXL3_MIX", "exl3_mix", "exl3_kfc", "kfc", "ragged_experts"];
+
+fn detect_exl3_mix(obj: &serde_json::Map<String, Value>, ragged: Option<&RaggedExperts>) -> bool {
+    if ragged.is_some() { return true; }
+    for key in ["EXL3_MIX", "exl3_mix"] {
+        if let Some(v) = obj.get(key) {
+            match v {
+                Value::Bool(b) => if *b { return true; },
+                Value::Null => {}
+                _ => return true,
+            }
+        }
+    }
+    for key in ["quant_method", "quant_format", "format", "method"] {
+        if obj.get(key).and_then(Value::as_str).is_some_and(|s| s.to_ascii_uppercase().contains("EXL3_MIX")) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_ragged(obj: &serde_json::Map<String, Value>) -> Result<Option<RaggedExperts>> {
-    for key in ["exl3_kfc", "kfc", "ragged_experts"] {
+    for key in RAGGED_MANIFEST_KEYS {
         let Some(v) = obj.get(key) else { continue };
         let table = match v {
-            Value::Array(_) => v,
+            Value::Array(_) => Some(v),
             Value::Object(o) => {
                 // Single layer table directly, or per-layer map, or `{ "experts": [...] }`.
                 if let Some(t) = o.get("experts").or_else(|| o.get("table")).or_else(|| o.get("entries")) {
-                    t
+                    t.as_array().map(|_| t)
                 } else if let Some(Value::Object(layers)) = o.get("layers") {
                     layers
-                        .iter()
-                        .find_map(|(_, v)| v.as_array().map(|_| v))
-                        .ok_or_else(|| anyhow::anyhow!("{key}.layers: no layer expert array found"))?
-                } else if let Some((_, Value::Array(_))) = o.iter().next() {
+                        .values()
+                        .find_map(|v| v.as_array().map(|_| v))
+                } else if let Some((_, Value::Array(_))) = o.iter().find(|(_, v)| v.is_array()) {
                     // Per-layer map: pick the first layer table for the top-level summary; callers can parse
                     // individual layers with `ragged_experts_for_layer`.
-                    &o.iter().next().unwrap().1
+                    o.iter().find_map(|(_, v)| v.as_array().map(|_| v))
                 } else {
-                    bail!("{key}: cannot find expert table array");
+                    None
                 }
             }
-            _ => bail!("{key}: expected array or object"),
+            // EXL3_MIX may also be a boolean/enabled marker without a table; headers remain authoritative.
+            _ => None,
         };
-        return Ok(Some(RaggedExperts::from_json(table)?));
+        if let Some(t) = table { return Ok(Some(RaggedExperts::from_json(t)?)); }
     }
     Ok(None)
 }
 
-/// Parse a per-layer ragged table from a manifest with `exl3_kfc.layers.<layer>` or a flat table.
+/// Parse a per-layer ragged table from a manifest with `EXL3_MIX`/`exl3_kfc.layers.<layer>` or a flat table.
 pub fn ragged_experts_for_layer(manifest: &Exl3Manifest, layer: &str) -> Result<Option<RaggedExperts>> {
-    for key in ["exl3_kfc", "kfc", "ragged_experts"] {
+    for key in RAGGED_MANIFEST_KEYS {
         let Some(v) = manifest.raw.get(key) else { continue };
         if let Some(o) = v.as_object() {
             if let Some(Value::Object(layers)) = o.get("layers") {
@@ -529,5 +601,52 @@ mod tests {
         assert!(m.check_module("model.layers.0.mlp.experts.0", &[4, 8, 64], Codebook::Mul1, KRate::new(2, false).unwrap()).is_err());
         // Non-exl3 quant method is rejected.
         assert!(Exl3Manifest::from_value(serde_json::json!({"quant_method": "gguf"}), None).is_err());
+    }
+
+    #[test]
+    fn exl3_mix_declarations_and_config_json_layout_parse() {
+        // EXL3_MIX as a boolean marker with per-layer tables; headers remain authoritative without a table.
+        let raw = serde_json::json!({
+            "quant_method": "exl3",
+            "EXL3_MIX": true,
+            "layers": { "0": [[0, 3, 2, 64]] }
+        });
+        // EXL3_MIX metadata without table parses as a marker.
+        let m = Exl3Manifest::from_value(raw, None).unwrap();
+        assert!(m.exl3_mix);
+        assert!(m.ragged_experts.is_none());
+
+        let raw = serde_json::json!({
+            "quant_method": "exl3",
+            "exl3_mix": { "layers": { "3": [
+                {"expert_ptr": 0, "k_rate": 1.5, "codebook_id": "mul1", "shape_stride": 16},
+                {"expert_ptr": 16, "k_rate": 3.0, "codebook_id": "3inst", "shape_stride": 16},
+            ]}}
+        });
+        let m = Exl3Manifest::from_value(raw, None).unwrap();
+        assert!(m.exl3_mix);
+        let layer = ragged_experts_for_layer(&m, "3").unwrap().unwrap();
+        assert_eq!(layer.get(0).unwrap().rate().unwrap().as_f32(), 1.5);
+        assert_eq!(layer.get(1).unwrap().rate().unwrap().as_f32(), 3.0);
+        assert_eq!(m.ragged_experts.as_ref().unwrap().len(), 2);
+
+        // Standard config.json with an embedded quantization_config object.
+        let dir = std::env::temp_dir().join(format!("strata-exl3-fmt-{}-{}", std::process::id(), unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), serde_json::json!({
+            "model_type": "qwen4",
+            "quantization_config": { "quant_method": "exl3", "bits": 3.0, "codebook": "mul1" }
+        }).to_string()).unwrap();
+        let m = Exl3Manifest::open(&dir).unwrap();
+        assert_eq!(m.bits, Some(3.0));
+        assert!(!m.exl3_mix);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn unique() -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::time::SystemTime::now().hash(&mut h);
+        h.finish()
     }
 }

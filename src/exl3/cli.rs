@@ -9,9 +9,9 @@ use crate::exl3::backend::{
     CpuExl3Backend, Exl3Backend, Exl3BackendKind, resolve_backend,
 };
 use crate::exl3::codebook::{Codebook, LUT_BYTES};
-use crate::exl3::format::{Exl3Manifest, RaggedExperts, ragged_experts_for_layer};
+use crate::exl3::format::{Exl3Manifest, RAGGED_MANIFEST_KEYS, RaggedExperts, ragged_experts_for_layer};
 use crate::exl3::runtime::{
-    Exl3Linear, Exl3Model, MemoryReport, OpenOptions, Placement, inspect_linear,
+    Exl3Linear, Exl3Model, MemoryReport, OpenOptions, PleTable, Placement, inspect_linear,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -141,6 +141,10 @@ pub struct InspectReport {
     pub codebook_lut_bytes: usize,
     pub trellis_bytes: usize,
     pub ragged: Option<RaggedSummary>,
+    /// Bundled EXL3-KFC sidecars discovered beside the shards: `(role, path)`.
+    pub sidecars: Vec<(String, String)>,
+    /// Header-authoritative metadata for `per_layer_token_embd.weight` when present (may be padded vs config).
+    pub ple: Option<PleTable>,
     pub memory: MemoryReport,
     pub summary: String,
     pub smoke: Vec<SmokeReport>,
@@ -338,7 +342,11 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         .filter_map(|&id| Codebook::from_id(id).map(|cb| cb.name().to_string()))
         .collect();
     let codebook_lut_bytes = codebook_ids.len() * LUT_BYTES;
-    let ragged = ragged_summary(&model.manifest)?;
+    let ragged = ragged_summary(&model)?;
+    let sidecars = model.sidecars().entries().into_iter()
+        .map(|(role, path)| (role.to_string(), path.display().to_string()))
+        .collect();
+    let ple = model.ple_table()?;
     Ok(InspectReport {
         model: model.root.display().to_string(),
         backend: opts.backend.name().to_string(),
@@ -352,16 +360,19 @@ pub fn inspect_model(model: &Exl3Model, opts: &InspectOptions) -> Result<Inspect
         codebook_lut_bytes,
         trellis_bytes,
         ragged,
+        sidecars,
+        ple,
         summary: memory.summary(),
         memory,
         smoke: Vec::new(),
     })
 }
 
-fn ragged_summary(manifest: &Exl3Manifest) -> Result<Option<RaggedSummary>> {
+fn ragged_summary(model: &Exl3Model) -> Result<Option<RaggedSummary>> {
+    let manifest: &Exl3Manifest = &model.manifest;
     let mut tables: Vec<RaggedExperts> = Vec::new();
     let mut collected_layers = false;
-    for key in ["exl3_kfc", "kfc", "ragged_experts"] {
+    for key in RAGGED_MANIFEST_KEYS {
         let Some(v) = manifest.raw.get(key) else { continue };
         if let Some(o) = v.as_object() {
             if let Some(Value::Object(layers)) = o.get("layers") {
@@ -388,6 +399,10 @@ fn ragged_summary(manifest: &Exl3Manifest) -> Result<Option<RaggedSummary>> {
     }
     if !collected_layers && tables.is_empty() {
         if let Some(r) = &manifest.ragged_experts { tables.push(r.clone()); }
+    }
+    if tables.is_empty() {
+        // EXL3_MIX may omit a JSON table entirely: derive per-projection tables from each expert's own header.
+        tables = model.header_ragged_experts()?.into_iter().map(|(_, r)| r).collect();
     }
     if tables.is_empty() { return Ok(None); }
     let (mut entries, mut actual_bytes, mut padded_bytes) = (0usize, 0usize, 0usize);
@@ -569,6 +584,17 @@ fn write_human(report: &InspectReport, opts: &InspectOptions, out: &mut dyn Writ
     } else {
         writeln!(out, "ragged experts: none")?;
     }
+    if !report.sidecars.is_empty() {
+        let joined = report.sidecars.iter().map(|(r, p)| format!("{r}={p}")).collect::<Vec<_>>().join(", ");
+        writeln!(out, "sidecars: {joined}")?;
+    }
+    if let Some(p) = &report.ple {
+        writeln!(
+            out,
+            "per_layer_token_embd.weight: header shape {:?} ({} B), declared {:?}, padded_beyond_config={}",
+            p.shape, p.nbytes, p.declared_shape, p.padded_beyond_config,
+        )?;
+    }
     if opts.list && !opts.json {
         for m in &report.modules { writeln!(out, "{}", m.key)?; }
     } else {
@@ -665,6 +691,15 @@ fn report_json(r: &InspectReport) -> Value {
             "mixed_k": g.mixed_k,
             "half_bit": g.half_bit,
             "rates": g.rates,
+        })),
+        "sidecars": r.sidecars.iter().map(|(role, path)| json!({"role": role, "path": path})).collect::<Vec<_>>(),
+        "ple": r.ple.as_ref().map(|p| json!({
+            "name": p.name,
+            "dtype": format!("{:?}", p.dtype),
+            "shape": p.shape,
+            "nbytes": p.nbytes,
+            "declared_shape": p.declared_shape,
+            "padded_beyond_config": p.padded_beyond_config,
         })),
         "memory": memory_json(&r.memory),
         "summary": r.summary,

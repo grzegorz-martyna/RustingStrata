@@ -6,10 +6,10 @@
 
 use crate::exl3::codebook::{Codebook, LUT_BYTES};
 use crate::exl3::format::{ragged_experts_for_layer, Exl3Manifest, KRate, RaggedExperts};
-use crate::exl3::safetensors::{Dtype, TensorStore};
+use crate::exl3::safetensors::{Dtype, Sidecars, TensorStore};
 use crate::exl3::trellis::{forward_cpu, reconstruct_exl3, TrellisView};
 use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// `AUTO_RECONSTRUCT_THRESHOLD` from `EXL3_RUNTIME_AND_TESTS.md`: rows at or below this use fused dequant-GEMV,
@@ -52,8 +52,14 @@ pub fn unpack_sign_bitfield(words: &[i16], out_features: usize) -> Result<Vec<f3
     Ok(out)
 }
 
-fn marker_present(store: &TensorStore, name: &str) -> bool {
-    store.contains(name)
+/// Marker tensors (`.mul1`/`.mcg`) exist as optional integer/codebook-modifier metadata (`.mul1` is uint32 or
+/// packed words in EXL3-KFC). Presence selects the codebook; validate the dtype without decoding the payload.
+fn marker_present(store: &TensorStore, name: &str) -> Result<bool> {
+    let Some(info) = store.info(name) else { return Ok(false) };
+    match info.dtype {
+        Dtype::I16 | Dtype::U16 | Dtype::I32 | Dtype::U32 | Dtype::I64 | Dtype::U64 => Ok(true),
+        ref other => bail!("{name}: marker tensor must be integer metadata, got {other:?}"),
+    }
 }
 
 /// Inspect one module's EXL3 headers without decoding the trellis.
@@ -67,8 +73,8 @@ pub fn inspect_linear(store: &TensorStore, key: &str) -> Result<LinearMeta> {
         bail!("{tname}: trellis must be 3-D (k/16, n/16, 16*K), got {:?}", info.shape);
     }
     let (tiles_k, tiles_n, words) = (info.shape[0], info.shape[1], info.shape[2]);
-    let mcg = marker_present(store, &format!("{key}.mcg"));
-    let mul1 = marker_present(store, &format!("{key}.mul1"));
+    let mcg = marker_present(store, &format!("{key}.mcg"))?;
+    let mul1 = marker_present(store, &format!("{key}.mul1"))?;
     let codebook = Codebook::from_markers(mcg, mul1).map_err(anyhow::Error::msg)?;
     let rate = KRate::from_trellis_last_dim(words, codebook)?;
     let has_suh = store.contains(&format!("{key}.suh"));
@@ -124,8 +130,8 @@ impl Exl3Linear {
             let name = format!("{key}.{suffix}");
             if store.contains(&name) {
                 let info = store.info(&name).unwrap();
-                if info.dtype != Dtype::F16 && info.dtype != Dtype::F32 {
-                    bail!("{name}: expected F16/F32, got {:?}", info.dtype);
+                if info.dtype != Dtype::F16 && info.dtype != Dtype::F32 && info.dtype != Dtype::BF16 {
+                    bail!("{name}: expected F16/BF16/F32, got {:?}", info.dtype);
                 }
                 let v = store.read_f32(&name)?;
                 if v.len() != out_features {
@@ -148,8 +154,8 @@ impl Exl3Linear {
         let bias = if meta.has_bias {
             let bname = format!("{key}.bias");
             let info = store.info(&bname).unwrap();
-            if info.dtype != Dtype::F16 && info.dtype != Dtype::F32 {
-                bail!("{bname}: expected F16/F32, got {:?}", info.dtype);
+            if info.dtype != Dtype::F16 && info.dtype != Dtype::F32 && info.dtype != Dtype::BF16 {
+                bail!("{bname}: expected F16/BF16/F32, got {:?}", info.dtype);
             }
             let v = store.read_f32(&bname)?;
             if v.len() != meta.n {
@@ -396,6 +402,62 @@ impl Default for OpenOptions {
     }
 }
 
+/// Name of the Qwen4-style per-layer token embedding table which EXL3-KFC may pad beyond `config.json`.
+pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
+
+/// Header-derived metadata for `per_layer_token_embd.weight`. EXL3-KFC may pad this tensor beyond the size declared
+/// in `config.json`, so the safetensors header shape is authoritative for allocation/iteration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PleTable {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub nbytes: usize,
+    /// Shape declared in `config.json` when it could be located; informational only, never used to allocate.
+    pub declared_shape: Option<Vec<usize>>,
+    pub padded_beyond_config: bool,
+}
+
+fn parse_shape_value(v: &serde_json::Value) -> Option<Vec<usize>> {
+    if let Some(arr) = v.as_array() {
+        if arr.iter().all(|x| x.is_u64()) {
+            return Some(arr.iter().filter_map(|x| x.as_u64().map(|d| d as usize)).collect());
+        }
+        return None;
+    }
+    if let Some(o) = v.as_object() {
+        if let Some(shape) = o.get("shape") {
+            return parse_shape_value(shape);
+        }
+    }
+    None
+}
+
+fn find_declared_shape(v: &serde_json::Value, tensor: &str) -> Option<Vec<usize>> {
+    let obj = v.as_object()?;
+    if let Some(x) = obj.get(tensor) {
+        if let Some(s) = parse_shape_value(x) { return Some(s); }
+    }
+    if tensor == PLE_TENSOR {
+        if let Some(x) = obj.get("per_layer_token_embd") {
+            if let Some(s) = parse_shape_value(x) { return Some(s); }
+        }
+    }
+    // Architecture configs often nest text-model hyperparameters.
+    for key in ["text_config", "llm_config", "language_config", "model_config", "config"] {
+        if let Some(child) = obj.get(key) {
+            if let Some(s) = find_declared_shape(child, tensor) { return Some(s); }
+        }
+    }
+    None
+}
+
+fn declared_shape_from_config(root: &Path, tensor: &str) -> Option<Vec<usize>> {
+    let bytes = std::fs::read(root.join("config.json")).ok()?;
+    let cfg: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    find_declared_shape(&cfg, tensor)
+}
+
 /// Honest memory accounting: every byte is a real allocation (or a documented reservation), and device workspace
 /// and overhead are reported separately from weight residency.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -450,8 +512,15 @@ impl Exl3Model {
         if root.is_file() {
             bail!("EXL3 model needs a checkpoint directory with a manifest, got file {}", root.display());
         }
-        let manifest = Exl3Manifest::open(&root)?;
+        let manifest_result = Exl3Manifest::open(&root);
         let store = TensorStore::open(&root).with_context(|| format!("opening EXL3 shards in {}", root.display()))?;
+        let manifest = match manifest_result {
+            Ok(m) => m,
+            Err(err) => match Exl3Manifest::from_safetensors_metadata(&store, None)? {
+                Some(m) => m,
+                None => return Err(err),
+            },
+        };
         let mut linear_keys = Vec::new();
         let mut codebooks_used = HashSet::new();
         for name in store.names() {
@@ -473,6 +542,71 @@ impl Exl3Model {
         Exl3Linear::from_store(&self.store, key)
     }
 
+    /// Standardized EXL3-KFC sidecar files found beside the backbone shards (MTP, vision, n-gram/PLE).
+    pub fn sidecars(&self) -> &Sidecars { self.store.sidecars() }
+
+    /// Header-authoritative metadata for `per_layer_token_embd.weight` when present. Padding beyond `config.json`
+    /// is reported, never used to size buffers: use `self.store.read_f32(PLE_TENSOR)` (length = header numel) or
+    /// iterate by `shape`.
+    pub fn ple_table(&self) -> Result<Option<PleTable>> {
+        let Some(info) = self.store.info(PLE_TENSOR) else { return Ok(None) };
+        match info.dtype {
+            Dtype::F16 | Dtype::BF16 | Dtype::F32 | Dtype::F64 => {}
+            ref other => bail!("{PLE_TENSOR}: expected F16/BF16/F32, got {other:?}"),
+        }
+        let declared_shape = declared_shape_from_config(&self.root, PLE_TENSOR);
+        let padded_beyond_config = declared_shape.as_ref().is_some_and(|d| d != &info.shape);
+        Ok(Some(PleTable {
+            name: PLE_TENSOR.to_string(),
+            dtype: info.dtype.clone(),
+            shape: info.shape.clone(),
+            nbytes: info.nbytes(),
+            declared_shape,
+            padded_beyond_config,
+        }))
+    }
+
+    /// Build a ragged per-expert table strictly from the actual per-expert trellis headers (shapes, rates,
+    /// codebook markers). This is the EXL3_MIX discovery path when no JSON table is supplied.
+    pub fn ragged_experts_from_headers(&self, expert_keys: &[String]) -> Result<RaggedExperts> {
+        if expert_keys.is_empty() { bail!("cannot derive ragged table from empty expert list"); }
+        let mut entries = Vec::with_capacity(expert_keys.len());
+        let mut ptr = 0usize;
+        for key in expert_keys {
+            let meta = inspect_linear(&self.store, key).with_context(|| format!("inspecting expert {key}"))?;
+            let tiles = meta.trellis_shape[0].checked_mul(meta.trellis_shape[1])
+                .ok_or_else(|| anyhow::anyhow!("{key}: tile count overflow"))?;
+            let tiles32 = u32::try_from(tiles).with_context(|| format!("{key}: tile count too large"))?;
+            let ptr32 = u32::try_from(ptr).with_context(|| format!("{key}: cumulative tile offset too large"))?;
+            entries.push(crate::exl3::format::ExpertEntry::new(ptr32, meta.rate, meta.codebook, tiles32));
+            ptr = ptr.checked_add(tiles).ok_or_else(|| anyhow::anyhow!("{key}: cumulative tile count overflow"))?;
+        }
+        RaggedExperts::from_entries(entries)
+    }
+
+    /// Discover MoE expert groups (`.experts.<n>`) from headers and build one ragged table per projection group.
+    /// No manifest metadata is required; mixed-K/half-bit layouts are read from each expert's own tensor shape.
+    pub fn header_ragged_experts(&self) -> Result<Vec<(String, RaggedExperts)>> {
+        let mut groups: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+        for key in &self.linear_keys {
+            let Some(rest) = key.split_once(".experts.").map(|(_, r)| r) else { continue };
+            let Some((idx, proj)) = rest.split_once('.') else { continue };
+            let Ok(expert_idx) = idx.parse::<usize>() else { continue };
+            let group = key.replacen(&format!(".experts.{idx}."), ".experts.*.", 1);
+            let _ = proj;
+            groups.entry(group).or_default().push((expert_idx, key.clone()));
+        }
+        let mut out = Vec::with_capacity(groups.len());
+        for (group, mut experts) in groups {
+            experts.sort_by_key(|(i, _)| *i);
+            let keys: Vec<String> = experts.into_iter().map(|(_, k)| k).collect();
+            let ragged = self.ragged_experts_from_headers(&keys)
+                .with_context(|| format!("deriving ragged table for {group}"))?;
+            out.push((group, ragged));
+        }
+        Ok(out)
+    }
+
     /// Number of stored modules and total raw tensor bytes (headers only; nothing decoded).
     pub fn module_count(&self) -> usize { self.linear_keys.len() }
 
@@ -481,8 +615,11 @@ impl Exl3Model {
     /// Check a layer's ragged mixed-K table against the actual per-expert headers: every expert keeps its own
     /// rate/codebook/stride and the table must not describe uniform padding to the widest rate.
     pub fn validate_ragged_layer(&self, layer: &str, expert_keys: &[String]) -> Result<Option<RaggedExperts>> {
-        let Some(ragged) = ragged_experts_for_layer(&self.manifest, layer)?.or_else(|| self.manifest.ragged_experts.clone()) else {
-            return Ok(None);
+        if expert_keys.is_empty() { return Ok(None); }
+        let explicit = ragged_experts_for_layer(&self.manifest, layer)?.or_else(|| self.manifest.ragged_experts.clone());
+        let Some(ragged) = explicit else {
+            // No JSON table: derive EXL3_MIX metadata directly from each expert's safetensors headers.
+            return Ok(Some(self.ragged_experts_from_headers(expert_keys)?));
         };
         if ragged.len() != expert_keys.len() {
             bail!(
@@ -490,6 +627,7 @@ impl Exl3Model {
                 ragged.len(), expert_keys.len()
             );
         }
+        let mut ptr = 0usize;
         for (i, key) in expert_keys.iter().enumerate() {
             let meta = inspect_linear(&self.store, key)?;
             let entry = ragged.get(i).unwrap();
@@ -505,6 +643,21 @@ impl Exl3Model {
                     entry.codebook()?.name(), meta.codebook.name()
                 );
             }
+            let tiles = meta.trellis_shape[0].checked_mul(meta.trellis_shape[1])
+                .ok_or_else(|| anyhow::anyhow!("{key}: tile count overflow"))?;
+            if usize::try_from(entry.expert_ptr)? != ptr {
+                bail!(
+                    "layer {layer} expert {i} ({key}): ragged expert_ptr {} != header cumulative tile offset {ptr}",
+                    entry.expert_ptr
+                );
+            }
+            if usize::try_from(entry.shape_stride)? != tiles {
+                bail!(
+                    "layer {layer} expert {i} ({key}): ragged shape_stride {} != header tiles_k*tiles_n {tiles}",
+                    entry.shape_stride
+                );
+            }
+            ptr = ptr.checked_add(tiles).ok_or_else(|| anyhow::anyhow!("layer {layer}: tile count overflow"))?;
         }
         if ragged.host_payload_bytes() > ragged.padded_payload_bytes() {
             bail!("layer {layer}: ragged payload accounting exceeds padded estimate");
@@ -550,7 +703,8 @@ impl Exl3Model {
         let metadata_bytes = std::fs::metadata(self.manifest.source_path.as_deref().unwrap_or(&self.root))
             .map(|m| m.len() as usize).unwrap_or(0);
         let ragged_bytes = self.manifest.ragged_experts.as_ref().map_or(0, |r| r.len() * 16);
-        let host_aux_bytes = metadata_bytes + ragged_bytes;
+        let ple_bytes = self.ple_table().ok().flatten().map_or(0, |p| p.nbytes);
+        let host_aux_bytes = metadata_bytes.saturating_add(ragged_bytes).saturating_add(ple_bytes);
         let host_weights_bytes = mgr.host_bytes();
         let device_weights_bytes = mgr.device_bytes();
         let host_workspace_bytes = opts.host_workspace_bytes;
@@ -845,6 +999,155 @@ mod tests {
         assert!(model.validate_ragged_layer("0", &keys).is_err());
         // Mixed-K bytes are strictly less than uniform padding to the widest rate.
         assert!(r.host_payload_bytes() < r.padded_payload_bytes());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bf16_aux_tensors_and_header_derived_exl3_mix_and_uint32_mul1() {
+        use crate::exl3::trellis::pack_windows_u16;
+        let dir = temp_dir("bf16mix");
+        write_manifest(&dir, "mul1", None);
+        let keys = [
+            ("model.layers.2.mlp.experts.0.gate_proj", KRate::new(1, true).unwrap(), Codebook::Mul1),
+            ("model.layers.2.mlp.experts.1.gate_proj", KRate::new(3, false).unwrap(), Codebook::Inst3),
+        ];
+        let bf16 = |v: &[f32]| -> Vec<u8> {
+            v.iter().flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        for (key, rate, cb) in &keys {
+            let words = rate.words_per_tile();
+            let mut trellis = Vec::new();
+            for _ in 0..64 {
+                let packed = pack_windows_u16(&[0u16; 256], *rate).unwrap();
+                trellis.extend(packed.iter().map(|&w| w as i16));
+            }
+            let tbytes: Vec<u8> = trellis.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let suh: Vec<f32> = (0..128).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+            let svh: Vec<f32> = vec![0.5; 128];
+            let bias: Vec<f32> = vec![0.25; 128];
+            let mut owned: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = vec![
+                (format!("{key}.trellis"), Dtype::I16, vec![8, 8, words], tbytes),
+                (format!("{key}.suh"), Dtype::BF16, vec![128], bf16(&suh)),
+                (format!("{key}.svh"), Dtype::BF16, vec![128], bf16(&svh)),
+                (format!("{key}.bias"), Dtype::BF16, vec![128], bf16(&bias)),
+            ];
+            match cb {
+                Codebook::Inst3 => {}
+                Codebook::Mcg => owned.push((format!("{key}.mcg"), Dtype::U32, vec![1], 1u32.to_le_bytes().to_vec())),
+                // EXL3-KFC .mul1 may be uint32 or packed words; allow multi-word payload.
+                Codebook::Mul1 => owned.push((format!("{key}.mul1"), Dtype::U32, vec![2], [1u32, 2].iter().flat_map(|x| x.to_le_bytes()).collect())),
+            }
+            let refs: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)> = owned.iter()
+                .map(|(n, d, s, b)| (n.as_str(), d.clone(), s.clone(), b.clone())).collect();
+            let shard = dir.join(format!("shard-{}.safetensors", key.replace('.', "_")));
+            write_safetensors_mode(&shard, &refs);
+        }
+        let model = Exl3Model::open(&dir).unwrap();
+        assert!(!model.manifest.exl3_mix);
+        // Header discovery builds a per-projection mixed-K table with no JSON ragged metadata.
+        let groups = model.header_ragged_experts().unwrap();
+        assert_eq!(groups.len(), 1);
+        let (group, ragged) = &groups[0];
+        assert!(group.contains("experts.*"));
+        assert_eq!(ragged.len(), 2);
+        assert_eq!(ragged.get(0).unwrap().rate().unwrap().as_f32(), 1.5);
+        assert_eq!(ragged.get(1).unwrap().rate().unwrap().as_f32(), 3.0);
+        assert_eq!(ragged.get(0).unwrap().expert_ptr, 0);
+        assert_eq!(ragged.get(1).unwrap().expert_ptr, 64);
+        assert!(ragged.host_payload_bytes() < ragged.padded_payload_bytes());
+        // validate_ragged_layer falls back to headers when no table exists.
+        let expert_keys: Vec<String> = keys.iter().map(|(k, _, _)| k.to_string()).collect();
+        let validated = model.validate_ragged_layer("2", &expert_keys).unwrap().unwrap();
+        assert_eq!(validated.len(), 2);
+        // BF16 suh/svh/bias decode correctly and the uint32 multi-word .mul1 marker selects mul1.
+        let lin = model.linear(&expert_keys[0]).unwrap();
+        assert_eq!(lin.cb, Codebook::Mul1);
+        assert_eq!(lin.rate.as_f32(), 1.5);
+        assert_eq!(lin.suh[0], 1.0);
+        assert_eq!(lin.suh[1], -1.0);
+        assert_eq!(lin.svh[0], 0.5);
+        assert_eq!(lin.bias.as_ref().unwrap()[0], 0.25);
+        assert_eq!(lin.forward(&vec![0.0; 128], 1).unwrap().len(), 128);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn padded_ple_shape_comes_from_safetensors_header_and_sidecar_loads() {
+        use crate::exl3::safetensors::{SIDECAR_NGRAM, TensorStore};
+        let dir = temp_dir("ple");
+        write_manifest(&dir, "3inst", None);
+        synthetic_linear(&dir, "model.layers.0.self_attn.q_proj", KRate::new(2, false).unwrap(), Codebook::Inst3);
+        // Config declares [4, 8] but the header/table is padded to [8, 8] in the bundled ngram sidecar.
+        std::fs::write(dir.join("config.json"), serde_json::json!({
+            "model_type": "qwen4", "text_config": { "per_layer_token_embd.weight": [4, 8] }
+        }).to_string()).unwrap();
+        let bf16 = |v: &[f32]| -> Vec<u8> {
+            v.iter().flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()
+        };
+        let table: Vec<f32> = (0..64).map(|i| i as f32 * 0.5).collect();
+        write_safetensors_mode(&dir.join("model.safetensors"), &[
+            ("model.layers.0.self_attn.q_proj.trellis", Dtype::I16, vec![8, 8, 32], vec![0u8; 64 * 32 * 2]),
+            ("model.layers.0.self_attn.q_proj.suh", Dtype::BF16, vec![128], bf16(&vec![1.0; 128])),
+            ("model.layers.0.self_attn.q_proj.svh", Dtype::BF16, vec![128], bf16(&vec![1.0; 128])),
+        ]);
+        // Re-open store after adding sidecar (the helper above overwrote model.safetensors with valid EXL3 linear).
+        write_safetensors_mode(&dir.join(SIDECAR_NGRAM), &[
+            (PLE_TENSOR, Dtype::BF16, vec![8, 8], bf16(&table)),
+        ]);
+        // Add an index listing the backbone shard so sidecar discovery through index path is exercised.
+        std::fs::write(dir.join("model.safetensors.index.json"), serde_json::json!({
+            "weight_map": { "model.layers.0.self_attn.q_proj.trellis": "model.safetensors" }
+        }).to_string()).unwrap();
+        let model = Exl3Model::open(&dir).unwrap();
+        assert_eq!(model.sidecars().ngram_embedding.as_deref(), Some(dir.join(SIDECAR_NGRAM).as_path()));
+        let ple = model.ple_table().unwrap().unwrap();
+        assert_eq!(ple.shape, vec![8, 8]);
+        assert_eq!(ple.declared_shape.as_deref(), Some(&[4usize, 8][..]));
+        assert!(ple.padded_beyond_config);
+        assert_eq!(ple.nbytes, 64 * 2);
+        let vals = model.store.read_f32(PLE_TENSOR).unwrap();
+        assert_eq!(vals.len(), 64);
+        assert_eq!(vals[3], 1.5);
+        // Loader reports PLE bytes in host aux accounting using the header shape.
+        let (_, report) = model.plan_residency(&OpenOptions::default()).unwrap();
+        assert!(report.host_aux_bytes >= ple.nbytes);
+        let _ = TensorStore::open(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn quantization_metadata_in_safetensors_header_is_accepted_without_config() {
+        use crate::exl3::trellis::pack_windows_u16;
+        let dir = temp_dir("metaonly");
+        let key = "model.layers.0.self_attn.q_proj";
+        let rate = KRate::new(2, false).unwrap();
+        let words = rate.words_per_tile();
+        let packed = pack_windows_u16(&[0u16; 256], rate).unwrap();
+        let mut trellis = Vec::new();
+        for _ in 0..64 { trellis.extend(packed.iter().map(|&w| w as i16)); }
+        let tbytes: Vec<u8> = trellis.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let header = serde_json::json!({
+            "__metadata__": {
+                "quant_method": "exl3",
+                "codebook": "3inst",
+                "bits": "2.0"
+            },
+            format!("{key}.trellis"): { "dtype": "I16", "shape": [8, 8, words], "data_offsets": [0, tbytes.len()] },
+            format!("{key}.suh"): { "dtype": "BF16", "shape": [128], "data_offsets": [tbytes.len(), tbytes.len() + 256] },
+            format!("{key}.svh"): { "dtype": "BF16", "shape": [128], "data_offsets": [tbytes.len() + 256, tbytes.len() + 512] },
+        });
+        let hb = serde_json::to_vec(&header).unwrap();
+        let mut data = tbytes;
+        data.extend(std::iter::repeat_n(0u8, 512));
+        let mut file = Vec::new();
+        file.extend_from_slice(&(hb.len() as u64).to_le_bytes());
+        file.extend_from_slice(&hb);
+        file.extend_from_slice(&data);
+        std::fs::write(dir.join("model.safetensors"), file).unwrap();
+        let model = Exl3Model::open(&dir).unwrap();
+        assert_eq!(model.manifest.codebook, Some(Codebook::Inst3));
+        assert_eq!(model.manifest.bits, Some(2.0));
+        assert_eq!(model.linear_keys, vec![key.to_string()]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

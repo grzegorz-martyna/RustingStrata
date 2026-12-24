@@ -57,6 +57,57 @@ impl Dtype {
     }
 }
 
+/// Standardized EXL3-KFC bundled sidecar filenames placed beside the backbone shards.
+pub const SIDECAR_MTP: &str = "model-mtp-exl3.safetensors";
+pub const SIDECAR_VISION: &str = "model-vision-exl3.safetensors";
+pub const SIDECAR_NGRAM: &str = "ngram_embedding.safetensors";
+
+/// Optional EXL3-KFC sidecar files discovered in the checkpoint directory (exposed so callers that support MTP,
+/// vision or PLE can load them, while backbone-only callers can ignore them).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sidecars {
+    pub mtp: Option<PathBuf>,
+    pub vision: Option<PathBuf>,
+    pub ngram_embedding: Option<PathBuf>,
+}
+
+impl Sidecars {
+    pub fn is_empty(&self) -> bool {
+        self.mtp.is_none() && self.vision.is_none() && self.ngram_embedding.is_none()
+    }
+
+    /// `(role, path)` pairs in a stable order.
+    pub fn entries(&self) -> Vec<(&'static str, &Path)> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.mtp { out.push(("mtp", p.as_path())); }
+        if let Some(p) = &self.vision { out.push(("vision", p.as_path())); }
+        if let Some(p) = &self.ngram_embedding { out.push(("ngram_embedding", p.as_path())); }
+        out
+    }
+
+    fn detect(files: &[PathBuf]) -> Self {
+        let find = |want: &str| files.iter().find(|p| p.file_name().is_some_and(|n| n == want)).cloned();
+        Self {
+            mtp: find(SIDECAR_MTP),
+            vision: find(SIDECAR_VISION),
+            ngram_embedding: find(SIDECAR_NGRAM),
+        }
+    }
+}
+
+/// Decode a floating-point tensor payload to `f32` (F32/F16/BF16/F64).
+pub fn decode_f32(name: &str, dtype: &Dtype, bytes: &[u8]) -> Result<Vec<f32>> {
+    Ok(match dtype {
+        Dtype::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+        Dtype::F16 => bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+        Dtype::BF16 => bytes.chunks_exact(2)
+            .map(|c| f32::from_bits((u16::from_le_bytes([c[0], c[1]]) as u32) << 16))
+            .collect(),
+        Dtype::F64 => bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
+        other => bail!("{name}: expected F32/F16/BF16/F64, got {other:?}"),
+    })
+}
+
 /// One tensor entry inside a safetensors shard.
 #[derive(Clone, Debug)]
 pub struct TensorInfo {
@@ -83,6 +134,7 @@ pub struct SafeTensors {
     path: PathBuf,
     mmap: Mmap,
     tensors: HashMap<String, TensorInfo>,
+    metadata: HashMap<String, String>,
 }
 
 impl SafeTensors {
@@ -105,6 +157,16 @@ impl SafeTensors {
             .with_context(|| format!("parsing safetensors header {}", path.display()))?;
         let obj = header.as_object().ok_or_else(|| anyhow::anyhow!("{}: header is not an object", path.display()))?;
         let mut tensors = HashMap::new();
+        let mut metadata = HashMap::new();
+        if let Some(Value::Object(meta)) = obj.get("__metadata__") {
+            for (k, v) in meta {
+                let s = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                metadata.insert(k.clone(), s);
+            }
+        }
         for (name, entry) in obj {
             if name == "__metadata__" { continue; }
             let e = entry.as_object().ok_or_else(|| anyhow::anyhow!("{name}: tensor entry is not an object"))?;
@@ -131,10 +193,13 @@ impl SafeTensors {
             }
             tensors.insert(name.clone(), TensorInfo { name: name.clone(), dtype, shape, start, end });
         }
-        Ok(Self { path, mmap, tensors })
+        Ok(Self { path, mmap, tensors, metadata })
     }
 
     pub fn path(&self) -> &Path { &self.path }
+
+    /// `__metadata__` string map from the safetensors header.
+    pub fn metadata(&self) -> &HashMap<String, String> { &self.metadata }
 
     pub fn info(&self, name: &str) -> Option<&TensorInfo> { self.tensors.get(name) }
 
@@ -151,15 +216,10 @@ impl SafeTensors {
         self.tensors.keys().map(String::as_str)
     }
 
-    /// Read a contiguous f32 tensor (used for scales/biases in tests and aux tables).
+    /// Read a contiguous floating-point tensor as f32 (F32/F16/BF16/F64; used for scales, biases and aux tables).
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let info = self.info(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
-        let bytes = self.bytes_of(info);
-        match info.dtype {
-            Dtype::F32 => Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
-            Dtype::F16 => Ok(bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
-            ref d => bail!("{name}: expected F32/F16, got {d:?}"),
-        }
+        decode_f32(name, &info.dtype, self.bytes_of(info))
     }
 
     pub fn read_i16(&self, name: &str) -> Result<Vec<i16>> {
@@ -180,6 +240,7 @@ pub struct TensorStore {
     shards: Vec<SafeTensors>,
     index: HashMap<String, (usize, TensorInfo)>,
     total_bytes: usize,
+    sidecars: Sidecars,
 }
 
 impl TensorStore {
@@ -205,6 +266,14 @@ impl TensorStore {
             for file in weight_map.values() {
                 let name = file.as_str().ok_or_else(|| anyhow::anyhow!("weight_map value is not a string"))?;
                 files.insert(path.join(name));
+            }
+            // EXL3-KFC sidecars live beside the shards and may be absent from the backbone index. Include the
+            // standardized filenames when present so MTP/vision/PLE tensors are loadable (or ignorable).
+            for sidecar in [SIDECAR_MTP, SIDECAR_VISION, SIDECAR_NGRAM] {
+                let p = path.join(sidecar);
+                if p.is_file() && !files.iter().any(|f| f.file_name().is_some_and(|n| n == sidecar)) {
+                    files.insert(p);
+                }
             }
             let mut store = Self::from_files(files.into_iter().collect())?;
             // Prefer the index for lookup ordering, but every referenced tensor must exist.
@@ -237,12 +306,27 @@ impl TensorStore {
             shards.push(st);
         }
         let total_bytes = index.values().map(|(_, i)| i.nbytes()).sum();
-        Ok(Self { shards, index, total_bytes })
+        let sidecars = Sidecars::detect(&shards.iter().map(|s| s.path.clone()).collect::<Vec<_>>());
+        Ok(Self { shards, index, total_bytes, sidecars })
     }
 
     pub fn shards(&self) -> &[SafeTensors] { &self.shards }
 
     pub fn total_bytes(&self) -> usize { self.total_bytes }
+
+    /// Standardized EXL3-KFC sidecars found among the opened files.
+    pub fn sidecars(&self) -> &Sidecars { &self.sidecars }
+
+    /// Path of the shard holding `name`.
+    pub fn shard_path(&self, name: &str) -> Option<&Path> {
+        self.index.get(name).and_then(|(si, _)| self.shards.get(*si).map(|s| s.path()))
+    }
+
+    /// Whether `name` lives in a known EXL3-KFC sidecar file.
+    pub fn is_sidecar_tensor(&self, name: &str) -> bool {
+        let Some(p) = self.shard_path(name) else { return false };
+        p.file_name().is_some_and(|n| n == SIDECAR_MTP || n == SIDECAR_VISION || n == SIDECAR_NGRAM)
+    }
 
     pub fn contains(&self, name: &str) -> bool { self.index.contains_key(name) }
 
@@ -255,12 +339,7 @@ impl TensorStore {
 
     pub fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let (si, info) = self.index.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
-        let bytes = self.shards[*si].bytes_of(info);
-        match info.dtype {
-            Dtype::F32 => Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()),
-            Dtype::F16 => Ok(bytes.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect()),
-            ref d => bail!("{name}: expected F32/F16, got {d:?}"),
-        }
+        decode_f32(name, &info.dtype, self.shards[*si].bytes_of(info))
     }
 
     pub fn read_i16(&self, name: &str) -> Result<Vec<i16>> {
@@ -324,5 +403,56 @@ mod tests {
         assert_eq!(st.read_f32("w").unwrap(), elems);
         assert!(st.bytes("missing").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reads_bf16_and_discovers_index_shards_and_sidecars() {
+        let dir = std::env::temp_dir().join(format!("strata-st-bf16-{}-{}", std::process::id(), unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bf16: Vec<u8> = [1.0f32, -2.0, 0.5].iter()
+            .flat_map(|&x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        // Core shard listed by the HF index plus the three standardized EXL3-KFC sidecars.
+        let core = dir.join("model-00001-of-00002.safetensors");
+        write_safetensors(&core, &[
+            ("model.embed_tokens.weight", Dtype::BF16, vec![2, 2], vec![0u8; 8]),
+        ]);
+        let mtp = dir.join(SIDECAR_MTP);
+        write_safetensors(&mtp, &[("mtp.weight", Dtype::I16, vec![1], vec![7u8, 0])]);
+        let vision = dir.join(SIDECAR_VISION);
+        write_safetensors(&vision, &[("vision.weight", Dtype::F16, vec![1], vec![0u8, 0x3c])]);
+        let ngram = dir.join(SIDECAR_NGRAM);
+        write_safetensors(&ngram, &[("per_layer_token_embd.weight", Dtype::BF16, vec![1, 3], bf16)]);
+        let index = serde_json::json!({
+            "metadata": { "total_size": 8 },
+            "weight_map": { "model.embed_tokens.weight": "model-00001-of-00002.safetensors" }
+        });
+        std::fs::write(dir.join("model.safetensors.index.json"), serde_json::to_vec(&index).unwrap()).unwrap();
+        let store = TensorStore::open(&dir).unwrap();
+        assert!(store.contains("model.embed_tokens.weight"));
+        assert!(store.contains("mtp.weight"));
+        assert!(store.contains("vision.weight"));
+        assert!(store.contains("per_layer_token_embd.weight"));
+        assert_eq!(store.sidecars().mtp.as_deref(), Some(mtp.as_path()));
+        assert_eq!(store.sidecars().vision.as_deref(), Some(vision.as_path()));
+        assert_eq!(store.sidecars().ngram_embedding.as_deref(), Some(ngram.as_path()));
+        assert!(store.is_sidecar_tensor("per_layer_token_embd.weight"));
+        assert!(!store.is_sidecar_tensor("model.embed_tokens.weight"));
+        assert_eq!(store.shard_path("mtp.weight"), Some(mtp.as_path()));
+        assert_eq!(store.read_f32("per_layer_token_embd.weight").unwrap(), vec![1.0, -2.0, 0.5]);
+        // F16 + raw SafeTensors metadata access.
+        let single = dir.join("single.safetensors");
+        write_safetensors(&single, &[("h", Dtype::F16, vec![2], [0u8, 0x3c, 0u8, 0xbc].to_vec())]);
+        let st = SafeTensors::open(&single).unwrap();
+        assert_eq!(st.read_f32("h").unwrap(), vec![1.0, -1.0]);
+        assert!(st.metadata().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn unique() -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::time::SystemTime::now().hash(&mut h);
+        h.finish()
     }
 }

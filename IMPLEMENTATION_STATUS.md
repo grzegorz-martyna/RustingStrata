@@ -16,6 +16,15 @@ Last updated: 2026-12-24. Working tree changes are uncommitted.
 | Docs | `README.md`, `docs/README.md`, `docs/USAGE.md`, `docs/QUANTIZATION.md`, `docs/SERVER.md`, `docs/HOSTING.md`, `docs/COMPARING.md`, `docs/BENCHMARKS.md` | Rewritten/new terse table/command docs covering build, bench, perplexity/KL, EXL3/KVarN, cancellation/abort metadata, Docker and systemd behavior. |
 | EXL3 CLI integration | `src/main.rs`, `src/exl3/cli.rs` | `rustingstrata exl3 ...` subcommand wired; verified `exl3 --help` works after guarding clap `device` lookup for subcommands without engine flags. |
 
+## EXL3/EXL3-KFC spec reconciliation (2026-12-24)
+
+- Safetensors reader now decodes BF16 (and F64) alongside F16/F32; `suh`/`svh`/`bias` loaders accept BF16. Quantization metadata stored only in safetensors `__metadata__` (without `config.json`/`quantization_config.json`) is promoted into a manifest fallback.
+- TensorStore honors `model.safetensors.index.json` shards and additionally discovers standardized EXL3-KFC sidecars (`model-mtp-exl3.safetensors`, `model-vision-exl3.safetensors`, `ngram_embedding.safetensors`); exposes `sidecars()`, `shard_path()`, `is_sidecar_tensor()` and safetensors `__metadata__`.
+- `per_layer_token_embd.weight` is read from the safetensors header as authoritative; `Exl3Model::ple_table()` reports actual shape/dtype/bytes vs optional `config.json` declared shape and padding, and puts the actual bytes in host aux accounting. Inspect CLI shows PLE and sidecars.
+- `EXL3_MIX`/`exl3_mix` manifest declarations accepted; `Exl3Model::ragged_experts_from_headers()` / `header_ragged_experts()` derive per-expert mixed-K/half-bit tables from each expert's trellis shape and codebook markers without a JSON table; `validate_ragged_layer` checks explicit table rates, codebooks, pointers and strides against headers and falls back to header discovery.
+- `.mul1`/`.mcg` markers validate integer metadata dtype (uint32/packed words accepted) instead of requiring a specific scalar layout.
+- New focused tests for BF16 decode, HF index + sidecars, EXL3_MIX declaration/header discovery, padded PLE loading, and uint32 multi-word `.mul1`.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -26,10 +35,12 @@ Last updated: 2026-12-24. Working tree changes are uncommitted.
 - `cargo test --lib --profile dev klref` -> 4 passed.
 - `cargo test --bin rustingstrata bench_tests` -> 8 passed.
 - `cargo test --test bench_script` -> 3 passed.
+- Spec reconciliation: `cargo check --all-targets` passes; `exl3::safetensors` 2 passed, `exl3::format` 5 passed, `exl3::runtime` 6 passed, CLI parser test passed.
 
 ## Remaining tasks / validation
 
 1. Run the full unfiltered test suites if desired (`cargo test --lib --profile dev`, full `cargo test`): targeted suites above pass; `exl3::cli::tests::inspect_reports_honest_memory_ragged_and_cpu_smoke` is slow (~4 min in debug, investigate why if CI time matters).
+2. Remaining EXL3 spec edge: the exact real EXL3-KFC config schema for `EXL3_MIX` beyond marker/table forms and bundled sidecar quantization details remains unverified without a sample checkpoint.
 2. Real hardware/checkpoint validation (blocked here: no CUDA runtime/GPU and no EXL3-KFC sample checkpoint):
    - Compile/execute `exl3_kernels.cu` via NVRTC and run `rustingstrata exl3 --smoke` CUDA vs CPU parity on a real checkpoint.
    - Validate manifest parser against the exact `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` schema and a mixed-K/half-bit layer.

@@ -37,11 +37,14 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 
 | Feature | Details |
 |---|---|
-| Manifest | Standardized EXL3 JSON manifest + safetensors shards (multi-shard mmap reader) |
+| Container | HF sharded directory: `config.json` (`quantization_config`), `model.safetensors.index.json` (`weight_map`), `model-0000X-of-0000N.safetensors`; `quantization_config.json` and safetensors `__metadata__` fallback also accepted |
+| Aux dtypes | `suh`/`svh`/`bias` accept F16, BF16 and F32; marker tensors (`.mul1`/`.mcg`) accept integer metadata including uint32/packed words |
+| Sidecars | Standardized EXL3-KFC files discovered beside shards even when omitted from the index: `model-mtp-exl3.safetensors` (MTP), `model-vision-exl3.safetensors` (vision), `ngram_embedding.safetensors` (n-gram/PLE); exposed via `TensorStore::sidecars()` / `Exl3Model::sidecars()` and inspect output |
+| Padded PLE | `per_layer_token_embd.weight` shape is always read from the safetensors header, never allocated from `config.json`; `Exl3Model::ple_table()` reports actual vs declared shape and padding |
 | Rates | All `K = 1..8` bits; half-bit `K + 0.5` (`1.5/2.5/3.5`) via `k_rate = 2*K` in ragged tables or JSON objects |
 | Codebooks | `3inst`, `mcg`, `mul1`, bit-exact procedural decode/LUT; half-bit requires `mul1` |
 | Trellis | Tail-biting ring codec, all rates, tensor-core permutation, `H_128`, reconstruction, fused CPU forward |
-| Ragged MoE | `[expert_ptr, k_rate, codebook_id, shape_stride]` per expert; payload offsets use each expert's own `words_per_tile`; never padded to max width |
+| EXL3_MIX MoE | `EXL3_MIX`/`exl3_mix`/`exl3_kfc` declarations accepted; explicit `[expert_ptr, k_rate, codebook_id, shape_stride]` tables validated against headers, and mixed-K/half-bit tables are derived directly from each expert's own trellis shape/markers when no JSON table exists (`header_ragged_experts`); payload offsets use each expert's own `words_per_tile`; never padded to max width |
 | Residency | Host RAM vs device VRAM accounting; fixed device workspace/graph reserve subtracted before resident placement; cold modules reported as host offload |
 | CUDA seam | Dedicated NVRTC module `exl3_kernels.cu` (does not alter core kernel list): `exl3_gemv`, `exl3_gemm`, input/output Hadamard; uploads ragged metadata; CPU fallback with clear `CUDA unavailable` error |
 | CPU fallback | Bit-exact reference implementation; used for parity smoke tests |
