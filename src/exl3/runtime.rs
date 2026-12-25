@@ -429,9 +429,15 @@ fn ngram_tensor_info(info: &crate::exl3::safetensors::TensorInfo) -> NgramTensor
 
 fn ngram_shard_prefix(name: &str) -> Option<String> {
     let rest = name.strip_suffix(".trellis")?;
-    let (prefix, idx) = rest.rsplit_once(".shard_")?;
-    idx.parse::<usize>().ok()?;
+    let (prefix, _) = rest.rsplit_once(".shard_")?;
+    ngram_shard_index(name)?;
     Some(prefix.to_string())
+}
+
+fn ngram_shard_index(name: &str) -> Option<usize> {
+    let rest = name.strip_suffix(".trellis")?;
+    let (_, idx) = rest.rsplit_once(".shard_")?;
+    idx.parse::<usize>().ok()
 }
 
 fn parse_shape_value(v: &serde_json::Value) -> Option<Vec<usize>> {
@@ -648,6 +654,12 @@ pub fn inspect_token_embedding(store: &TensorStore, key: &str) -> Result<TokenEm
     let k_rate = KRate::from_x2(x2).ok_or_else(|| anyhow::anyhow!(
         "{trellis_name}: token embedding group_words {group_words} imply unsupported K rate (x2={x2}, expected 1..8 bits or 1.5/2.5/3.5)"
     ))?;
+    if k_rate.half {
+        bail!(
+            "{trellis_name}: token embedding ring codec requires an integer K in 1..=8, got {:.1}",
+            k_rate.as_f32()
+        );
+    }
     let codebook = Codebook::Mul1;
     k_rate.require_codebook(codebook)?;
     let trellis_bytes = trellis.nbytes();
@@ -874,6 +886,9 @@ impl Exl3Model {
                 ngram.head_bytes = ngram.head_bytes.saturating_add(info.nbytes());
             }
         }
+        // Shards are stored as shard_0..shard_N; row addressing follows the numeric index, not
+        // lexicographic order (where shard_10 would sort before shard_2).
+        ngram.shards.sort_by_key(|s| ngram_shard_index(&s.name));
         Ok(Some(ngram))
     }
 

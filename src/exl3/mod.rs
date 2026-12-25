@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod cli;
 pub mod codebook;
+pub mod embedding;
 pub mod format;
 pub mod runtime;
 pub mod safetensors;
@@ -19,6 +20,10 @@ pub use backend::{
     resolve_backend,
 };
 pub use codebook::{Codebook, decode, lut};
+pub use embedding::{
+    NGRAM_ROW_DIM, NgramEmbeddingTable, decode_ngram_row, decode_ring_row, decode_token_embedding_row,
+    hadamard_rotate, pack_ring_row, ring_dim, unpack_ring_row, words_for_ring,
+};
 pub use format::{
     ExpertEntry, Exl3Manifest, KRate, ManifestError, RAGGED_MANIFEST_KEYS, RaggedExperts, TensorDescriptor,
 };
