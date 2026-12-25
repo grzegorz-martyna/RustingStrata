@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated: 2026-12-24. Earlier workstreams committed/pushed (`5a1d6a9b`); real-schema EXL3-KFC changes are being committed in this pass.
+Last updated: 2026-12-25. Earlier workstreams committed/pushed through `db5a6d9b`; ring-codec embedding and `rs-bench` compatibility are in this pass.
 
 ## Done
 
@@ -8,10 +8,10 @@ Last updated: 2026-12-24. Earlier workstreams committed/pushed (`5a1d6a9b`); rea
 |---|---|---|
 | Cancellation core | `src/cancel.rs` | Shared token, child tokens with parent reason, typed `Cancelled {boundary, reason, disclosure}`, `check`, `is_cancelled`, request drops guard, `SIGINT`/`SIGTERM` async-safe handlers, disclosure strings, unit tests (8 passed incl. child/typed error). |
 | KVarN KV backend | `src/kvarn/{mod,spec,tile,pool}.rs` | Multi-bit symmetric/asymmetric specs, group presets, f16 reference fallback, tagged tiles, variance normalize/Hadamard, packing/dequant, float attention, preallocated pool/workspace subtraction, profiler over-reservation clamp, ref-counted shared prefix reuse + LRU idle eviction, job seal/commit/rollback, cancellation/finish recycling, accounting report. 23 unit tests passed. |
-| EXL3 core | `src/exl3/{codebook,format,safetensors,trellis,runtime,backend,cli}.rs` | Bit-exact codebooks (`3inst/mcg/mul1`), all rates incl. half-bit, multi-shard safetensors mmap, flexible manifest + ragged `[expert_ptr, k_rate, codebook_id, shape_stride]` table, tail-biting ring codec/H_128/reconstruction/CPU fused forward, residency + honest RAM/VRAM reports, kernel planning/ragged slicing, CPU backend, inspect/smoke CLI (`rustingstrata exl3`). |
+| EXL3 core | `src/exl3/{codebook,format,safetensors,trellis,runtime,embedding,backend,cli}.rs` | Bit-exact codebooks (`3inst/mcg/mul1`), all rates incl. half-bit, multi-shard safetensors mmap, flexible manifest + ragged `[expert_ptr, k_rate, codebook_id, shape_stride]` table, tail-biting ring codec/H_128/reconstruction/CPU fused forward, residency + honest RAM/VRAM reports, kernel planning/ragged slicing, CPU backend, inspect/smoke CLI (`rustingstrata exl3`), ring-codec token-embedding and hashed n-gram lookup (`src/exl3/embedding.rs`). |
 | EXL3 CUDA seam | `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu`, `src/cuda/mod.rs` | Dedicated NVRTC module with fused `exl3_gemv`, `exl3_gemm`, input/output Hadamard kernels; ragged metadata upload; per-expert rate/offset derived on device without padding; cached device weights with byte accounting; clear CUDA-unavailable error + CPU fallback; tests compile-check kernel source when NVRTC present. |
 | Cancellation plumbing | `src/gpu_model{,/prefill}.rs`, `src/main.rs` | Chunk/token checks in `prefill_with_cancel`, `prefill_cached_with_cancel`, image prefill range, `step_all_cancel`; `chat_cancel`, `chat_image_cancel`, `decode_cancel`; Sched active job token checks; CancelToken child of server stop; per-request disconnect watcher + drop guard; new SHA/accept 503 on shutdown; SSE/JSON abort metadata + `finish="abort"` + disclosure logs. |
-| Bench + KL | `src/klref.rs`, `src/main.rs`, `tools/bench_2x3060.sh` | Versioned `STRKREF\0` v1 reference writer/reader + validation/streaming; f64 log-sum-exp/log-probs, forward KL median/mean/p99/max/PPL/top-1 with tests. `perplexity --ref-out`; `kl`/`kl-div` command Markdown + `--json`. Bench greedy fixed seed, per-depth warmup default 1, reps, Markdown default + `--json`/`--json-out`, peak RAM (`VmHWM`) + approx peak VRAM, existing JSON fields preserved. |
+| Bench + KL | `src/klref.rs`, `src/main.rs`, `src/bin/rs-bench.rs`, `tools/bench_2x3060.sh` | Versioned `STRKREF\0` v1 reference writer/reader + validation/streaming; f64 log-sum-exp/log-probs, forward KL median/mean/p99/max/PPL/top-1 with tests. `perplexity --ref-out`; `kl`/`kl-div` command Markdown + `--json`. Bench greedy fixed seed, per-depth warmup default 1, reps, Markdown default + `--json`/`--json-out`, peak RAM (`VmHWM`) + approx peak VRAM, existing JSON fields preserved. `rs-bench` symlink binary defaults to `bench`, maps `-m/-p/-n/-r`, selects `kl` on `--kl-div` (`--ref-logits` alias); nonzero temperature rejected on `bench`/`kl`. |
 | Docker/shutdown | `Dockerfile`, `docker-compose.yml`, `src/main.rs` | Exec-form entrypoint retained, explicit `STOPSIGNAL SIGTERM`, Compose GPU/service with `stop_grace_period: 30s`, comments aligned to `docs/SERVER.md`; existing fallback exit monitor retained. |
 | Docs | `README.md`, `docs/README.md`, `docs/USAGE.md`, `docs/QUANTIZATION.md`, `docs/SERVER.md`, `docs/HOSTING.md`, `docs/COMPARING.md`, `docs/BENCHMARKS.md` | Rewritten/new terse table/command docs covering build, bench, perplexity/KL, EXL3/KVarN, cancellation/abort metadata, Docker and systemd behavior. |
 | EXL3 CLI integration | `src/main.rs`, `src/exl3/cli.rs` | `rustingstrata exl3 ...` subcommand wired; verified `exl3 --help` works after guarding clap `device` lookup for subcommands without engine flags. |
@@ -42,6 +42,13 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Inspect CLI human and JSON output report `token_embedding` separately; default `--smoke` module selection only considers linear modules. Unsupported layouts (missing signs, non-256 group_dim, non-rate row_words, K > 8, wrong dtype) fail with clear errors.
 - New synthetic tests cover real 2-D embedding schema recognition/exclusion/memory/manifest validation and CLI reporting/smoke selection.
 
+## Ring-codec embeddings and `rs-bench` compatibility (2026-12-25)
+
+- `src/exl3/embedding.rs` implements the reference `exl3_ngram_trellis` / token-embedding ring codec: LSB-first ring pack/unpack (fp16 scale word + bitstream), 16-bit stacked-state reconstruction, `mul1` decode, orthonormal 256-point Walsh-Hadamard rotation, per-group `signs` and `hidden_dim` truncation, per-head n-gram bias, and `NgramEmbeddingTable` with numeric shard ordering, EOS-segmented incremental hashing, and head offset/vocab mapping. `Exl3Model::{ngram_table, ngram_lookup, token_embedding_lookup, token_embedding_row}` expose mmap-backed row decode.
+- Runtime parsing fixes: n-gram shards are sorted by numeric shard index (`shard_2` before `shard_10`); half-bit token-embedding rates are rejected with a clear error because ring codec requires integer `K` 1..=8.
+- Real full checkpoint validation on `/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw` (CPU): 4 token embedding ids decoded to `2048` values, rms `6.56e-3`; n-gram lookup `16` heads x `128`, `K=8`, 128 shards, `4096` values, rms `2.51e-1`, deterministic.
+- `src/bin/rs-bench.rs -> ../main.rs` plus `normalize_rs_bench_args` and clap short/visible aliases provide the `rs-bench` benchmark and `--kl-div --ref-logits` invocation; `bench`/`kl` reject nonzero `--temp`/`--think-temp`/`--answer-temp`. Embedded `include_str!` paths use `CARGO_MANIFEST_DIR` and the dockerignore test extractor recognizes them.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -57,16 +64,17 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Qwen4 token-embedding pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 39 passed. Release CLI on `/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw`:
   - `exl3 --backend cpu --json`: opened 31,923 linear modules + 1 token embedding (excluded); embedding `248320x776` I16 + `[8,256]` F16, `K=6` `mul1`, `hidden=2048`, total 385,396,736 B; host aux 21,226,387,765 B; ~1.6 s / ~432 MiB RSS.
   - `exl3 --backend cpu --smoke --smoke-rows 2`: exit 0, default smoke selected `model.language_model.layers.0.mlp.experts.0.down_proj`, CPU rows=2 values=4096 finite=true passed=true; ~1.5 s / ~422 MiB RSS.
+- Ring-codec + `rs-bench` pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev embedding::` -> 5 passed, 1 ignored; ignored `real_checkpoint_embedding_and_ngram_lookup` passed against full local Qwen4 (rms values above); `cargo test --bin rustingstrata --profile dev bench_tests` -> 9 passed; `dockerignore_tests` -> 2 passed; `target/debug/rs-bench --help` and greedy `--temp 0.5` rejection verified.
 
 ## Remaining tasks / validation
 
 1. Run the full unfiltered test suites if desired (`cargo test --lib --profile dev`, full `cargo test`): targeted suites above pass; `exl3::cli::tests::inspect_reports_honest_memory_ragged_and_cpu_smoke` is slow (~4 min in debug, investigate why if CI time matters).
-2. Real hardware/payload validation (blocked here: no CUDA runtime/GPU and no full checkpoint weights):
+2. Real hardware validation (blocked here: no CUDA runtime/GPU):
    - Compile/execute `exl3_kernels.cu` via NVRTC and run `rustingstrata exl3 --smoke` CUDA vs CPU parity on a real checkpoint.
-   - Run CPU numeric parity/smoke against real payload weights and validate ngram table lookup numerics (only real headers/metadata were available; local fixture payloads are zero-filled).
-   - Run `rs-bench`/`bench` and `kl --ref` against real models; update numbers/docs if needed.
+   - Add CUDA ring-decode kernels for token-embedding/n-gram tables and compare them with the CPU `embedding.rs` path.
+   - Run `rs-bench`/`bench` and `kl --ref` against real models on GPU; update numbers/docs if needed.
 3. Engine integration follow-ups (not wired into live inference yet):
    - Live GGUF-only loader/engine still uses existing KV cache and GGUF weights; KVarN `TilePool` and EXL3 `Exl3Linear`/`Exl3Backend` are library/CLI seams. Wiring KVarN into `gpu_model` KV allocation/attention and EXL3 into model weight loading remains a larger follow-up.
-   - Expose `rs-bench` as a separate Cargo binary if tooling requires that exact name (currently `rustingstrata bench`; AGENTS examples mention `rs-bench`/`--kl-div`, actual CLI uses `rustingstrata bench` and `rustingstrata kl`/`kl-div`).
+   - Token-embedding and n-gram ring-codec lookup is a library API (`Exl3Model::token_embedding_lookup`, `Exl3Model::ngram_lookup`, `NgramEmbeddingTable`); CLI flags for embedding smoke lookup are optional follow-up.
 4. Docs check for any stale references (`docs/HOSTING.md` updated; old benchmark docs keep historical commands).
-5. Commit changes in focused conventional commits (earlier `876b1e37`, `5a1d6a9b` pushed; real-schema commit follows this pass).
+5. Commit changes in focused conventional commits (earlier `876b1e37`, `5a1d6a9b`, `db5a6d9b` pushed; ring-codec + `rs-bench` commit follows this pass).

@@ -8,6 +8,7 @@ Use the same machine, GGUF revision, prompt tokenizer/template, backend flags an
 # RustingStrata: greedy/temp 0, fixed seed, 1 discarded warmup per depth, timed repeats, Markdown table.
 rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42
 rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42 --json
+rs-bench -m "$M" -p 512,4096 -n 128 -r 5 --seed 42 --temp 0
 
 # llama.cpp: same file/GPU; tune -ncmoe/-ub for the file and record the flags.
 llama-bench -m "$M" -fa 1 -t 6 -r 5 -p 512,4096 -n 128
@@ -32,6 +33,7 @@ rustingstrata perplexity --model "$M_REF" --file corpus.txt --ctx-len 512 --chun
 # Candidate run: re-runs saved prompt tokens greedily and compares.
 rustingstrata kl --model "$M_NEW" --ref ref.kref --gpu --mtp 0
 rustingstrata kl --model "$M_NEW" --ref ref.kref --gpu --mtp 0 --json
+rs-bench -m "$M_NEW" --kl-div --ref-logits ref.kref --gpu --mtp 0
 ```
 
 `kl` output: forward KL median (primary), mean, p99, max, reference/candidate PPL, top-1 agreement. `--json` schema is `strata.kl.v1`.

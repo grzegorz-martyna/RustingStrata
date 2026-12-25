@@ -12,9 +12,9 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
 | `serve` | Chat page and API server. See [Server API](#server-api). |
-| `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. |
+| `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. Short flags: `-m/-p/-n/-r`; also available as the `rs-bench` binary alias. |
 | `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. |
-| `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`. |
+| `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`; `--ref-logits` is a `--ref` alias. |
 | `exl3 --model DIR` | Inspect EXL3 checkpoint: rates/codebooks, mixed-K/half-bit ragged accounting, honest RAM/VRAM residency, optional `--smoke` CPU/CUDA forward. See [QUANTIZATION.md](QUANTIZATION.md). |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
@@ -36,6 +36,10 @@ rustingstrata bench --model "$M" --gpu --pp 512,4096 --tg 128 --reps 5 --seed 42
 rustingstrata bench --model "$M" --gpu --pp 512,8192 --tg 128 --reps 3 --warmup 1 --json
 rustingstrata bench --model "$M" --gpu --prompt-file prompt.txt --json-out bench.json
 
+# Same binary as rs-bench: defaults to bench, maps -m/-p/-n/-r, and --kl-div selects kl.
+rs-bench -m "$M" -p 512 -n 128 -r 5 --seed 42 --temp 0
+rs-bench -m "$M" --kl-div --ref-logits ref.kref
+
 # Perplexity and saved standardized reference (STRKREF v1: versioned header + tokens + raw f32 logits).
 rustingstrata perplexity --model "$M" --file corpus.txt --ctx-len 512 --chunks 36 --gpu --ref-out ref.kref
 rustingstrata perplexity --model "$M" --file corpus.txt --ctx-len 512 --gpu --kld-base legacy.bin
@@ -47,16 +51,17 @@ rustingstrata kl --model "$M" --ref ref.kref --gpu --json
 
 | Bench flag | Default | Meaning |
 |---|---|---|
-| `--pp LIST` | `512,4096` | Comma-separated prompt depths (tokens). |
-| `--tg N` | `128` | Decode tokens per run. |
-| `--reps N` | `3` | Timed repeats per depth. |
+| `-m, --model FILE` | required | Model path. |
+| `-p, --pp LIST` | `512,4096` | Comma-separated prompt depths (tokens). |
+| `-n, --tg N` | `128` | Decode tokens per run. |
+| `-r, --reps N` | `3` | Timed repeats per depth. |
 | `--warmup N` | `1` | Discarded warmup passes per depth. |
-| `--seed N` | `42` | Fixed deterministic seed recorded in output. |
+| `--seed N` | `42` | Fixed deterministic seed recorded in output (greedy bench does not sample). |
 | `--json` | off | Print JSON (`strata.bench.v1`) instead of Markdown table. |
 | `--json-out FILE` | none | Write JSON record to a file (`-` rejected; stdout keeps table). |
 | `--prompt-file FILE` | built-in | Deterministic prompt source (repeated if shorter than `--pp`). |
 
-Bench output reports prefill/decode mean (min-max) tok/s per depth and peak RAM (Linux `VmHWM`) and VRAM (driver used/total before teardown, approximate peak). `kl` reports median (primary), mean, p99, max, reference/candidate PPL and top-1 agreement. The saved reference format is documented in `src/klref.rs`.
+`bench` and `kl` are greedy/deterministic; `--temp 0` is accepted, while a nonzero `--temp`, `--think-temp` or `--answer-temp` is rejected instead of silently ignored. Bench output reports prefill/decode mean (min-max) tok/s per depth and peak RAM (Linux `VmHWM`) and VRAM (driver used/total before teardown, approximate peak). `kl` reports median (primary), mean, p99, max, reference/candidate PPL and top-1 agreement. The saved reference format is documented in `src/klref.rs`.
 
 ## Terminal
 

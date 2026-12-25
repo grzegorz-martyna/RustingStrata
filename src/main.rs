@@ -2467,14 +2467,14 @@ enum Cmd {
     /// Markdown table with mean (min-max) speed and peak RAM/VRAM; `--json` prints the same record to stdout and
     /// `--json-out PATH` writes it to a file (`strata.bench.v1`; `-` is rejected because stdout keeps the table).
     Bench {
-        #[arg(long)]
+        #[arg(long, short = 'm')]
         model: PathBuf,
         /// Prompt lengths in tokens. Defaults to 512,4096 or 32,384 for Kaze-T1.
-        #[arg(long, value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        #[arg(long, short = 'p', value_delimiter = ',', value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         pp: Vec<usize>,
-        #[arg(long, default_value_t = 128)]
+        #[arg(long, short = 'n', default_value_t = 128)]
         tg: usize,
-        #[arg(long, default_value_t = 3, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        #[arg(long, short = 'r', default_value_t = 3, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
         reps: usize,
         /// Discarded warmup passes (prefill + decode) per prompt depth [default: 1].
         #[arg(long, default_value_t = 1)]
@@ -2520,10 +2520,10 @@ enum Cmd {
     /// perplexities and top-1 agreement. Prints a Markdown table; `--json` prints one JSON object instead.
     #[command(name = "kl", alias = "kl-div", alias = "kl-divergence")]
     Kl {
-        #[arg(long)]
+        #[arg(long, short = 'm')]
         model: PathBuf,
         /// Reference file written by `perplexity --ref-out`.
-        #[arg(long = "ref", value_name = "FILE")]
+        #[arg(long = "ref", visible_alias = "ref-logits", value_name = "FILE")]
         reference: PathBuf,
         /// Print the record as JSON instead of a Markdown table.
         #[arg(long)]
@@ -2916,8 +2916,41 @@ fn verbose_is_known_before_loading_a_model() {
     assert!(!verbose_requested(&cli_command().try_get_matches_from(["rustingstrata", "serve"]).unwrap()));
 }
 
+/// `rs-bench` compatibility: the same binary under the `rs-bench` name defaults to `bench`, takes `-m/-p/-n/-r`
+/// (clap short flags), and `--kl-div` selects `kl` (`--ref-logits` is a `--ref` alias).
+fn normalize_rs_bench_args(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let Some(prog) = args.first() else { return args };
+    if Path::new(prog).file_stem().and_then(|s| s.to_str()) != Some("rs-bench") { return args; }
+    let kl_flag = |a: &std::ffi::OsString| a.to_str().is_some_and(|s| matches!(s, "--kl-div" | "--kl-divergence"));
+    let has_kl = args.iter().skip(1).any(kl_flag);
+    let rest = &args[1..];
+    let has_sub = rest.first().and_then(|a| a.to_str())
+        .is_some_and(|s| !s.starts_with('-') && matches!(s, "bench" | "kl" | "kl-div" | "kl-divergence"));
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(prog.clone());
+    if !has_sub {
+        out.push(std::ffi::OsString::from(if has_kl { "kl" } else { "bench" }));
+    }
+    for a in rest {
+        if kl_flag(a) { continue; }
+        out.push(a.clone());
+    }
+    out
+}
+
+/// Bench and KL are deterministic and greedy: a positive temperature flag would be ignored, so reject it.
+fn ensure_greedy_temperature(engine: &Engine, command: &str) -> anyhow::Result<()> {
+    for (flag, temp) in [("--temp", engine.temp), ("--think-temp", engine.think_temp), ("--answer-temp", engine.answer_temp)] {
+        if let Some(t) = temp && t > 0.0 {
+            anyhow::bail!("{command} is greedy (temperature 0): {flag} {t} would be ignored");
+        }
+    }
+    Ok(())
+}
+
 fn start() -> anyhow::Result<()> {
-    let (args, router) = expand_router(std::env::args_os().collect())?;
+    let args = normalize_rs_bench_args(std::env::args_os().collect());
+    let (args, router) = expand_router(args)?;
     if let Some(r) = router { let _ = ROUTER.set(r); }
     let m = cli_command().get_matches_from(expand_preset(args)?);
     // Own decoders bypass Engine::runner. Enable diagnostics before the loader and worker threads start.
@@ -3317,6 +3350,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if let Some(run) = &mut r { run.finish()?; }
         }
         Cmd::Kl { model, reference, json, mut engine } => {
+            ensure_greedy_temperature(&engine, "kl")?;
             let mut reader = klref::RefReader::open(&reference)?;
             let header = reader.header().clone();
             let (n_vocab, n_ctx, n_chunks) = (header.n_vocab(), header.ctx_len(), header.n_chunks());
@@ -3416,6 +3450,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if let Some(run) = &mut r { run.finish()?; }
         }
         Cmd::Bench { model, pp, tg, reps, warmup, json, json_out, prompt_file, mut engine } => {
+            ensure_greedy_temperature(&engine, "bench")?;
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let opts = BenchOpts { tg, reps, warmup, seed: engine.seed.unwrap_or(42), json_out, json_stdout: json };
             if let Some(f) = &prompt_file {
@@ -4851,8 +4886,8 @@ static CALIB_SEQ: AtomicUsize = AtomicUsize::new(0);
 /// repeated to length made n-gram and MTP drafts hit almost every time, so speculative decode looked faster than in
 /// real chats. `coding` is real code: it repeats punctuation and identifiers, which changes both n-gram acceptance
 /// and the prefill cost.
-const CALIB_PROSE: &str = include_str!("../docs/USAGE.md");
-const CALIB_CODE: &str = include_str!("calibrate.rs");
+const CALIB_PROSE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/docs/USAGE.md"));
+const CALIB_CODE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/calibrate.rs"));
 
 /// Resolve a task label to a prompt file.
 fn calib_prompt(task: &str, dir: &Path) -> anyhow::Result<Option<PathBuf>> {
@@ -8671,6 +8706,44 @@ mod bench_tests {
             assert!(json);
         }
     }
+
+    #[test]
+    fn rs_bench_argv_maps_to_bench_and_kl() {
+        use super::{Cmd, normalize_rs_bench_args};
+        let os = |v: &[&str]| -> Vec<std::ffi::OsString> { v.iter().map(std::ffi::OsString::from).collect() };
+        let bench = normalize_rs_bench_args(os(&[
+            "/usr/local/bin/rs-bench", "-m", "model.gguf", "-p", "512", "-n", "128", "-r", "5",
+            "--seed", "42", "--temp", "0",
+        ]));
+        assert_eq!(bench[1], "bench");
+        let Some(Cmd::Bench { model, pp, tg, reps, mut engine, .. }) = Cli::try_parse_from(&bench).unwrap().cmd else {
+            panic!("wrong command for {}", bench[0].to_string_lossy());
+        };
+        assert_eq!(model, std::path::PathBuf::from("model.gguf"));
+        assert_eq!((pp, tg, reps), (vec![512], 128, 5));
+        assert_eq!((engine.seed, engine.temp), (Some(42), Some(0.0)));
+        assert!(super::ensure_greedy_temperature(&engine, "bench").is_ok());
+        engine.temp = Some(0.7);
+        assert!(super::ensure_greedy_temperature(&engine, "bench").unwrap_err().to_string().contains("--temp 0.7"));
+
+        let kl = normalize_rs_bench_args(os(&[
+            "rs-bench", "-m", "model.gguf", "--kl-div", "--ref-logits", "ref.logits",
+        ]));
+        assert_eq!(kl[1], "kl");
+        assert!(!kl.iter().any(|a| a == "--kl-div"));
+        let Some(Cmd::Kl { model, reference, .. }) = Cli::try_parse_from(&kl).unwrap().cmd else {
+            panic!("wrong KL command");
+        };
+        assert_eq!(model, std::path::PathBuf::from("model.gguf"));
+        assert_eq!(reference, std::path::PathBuf::from("ref.logits"));
+
+        // Already a subcommand: no duplicate inserted. Ordinary binaries are untouched.
+        let explicit = normalize_rs_bench_args(os(&["rs-bench", "bench", "-m", "m.gguf"]));
+        assert_eq!(explicit[1], "bench");
+        assert_eq!(explicit[2], "-m");
+        let plain = os(&["rustingstrata", "--version"]);
+        assert_eq!(normalize_rs_bench_args(plain.clone()), plain);
+    }
 }
 
 #[cfg(test)]
@@ -9710,12 +9783,22 @@ mod dockerignore_tests {
                         rest = &rest[idx + mac.len()..];
                         let after_ws = rest.trim_start();
                         let Some(after_lparen) = after_ws.strip_prefix('(') else { continue };
-                        let Some(after_quote) = after_lparen.trim_start().strip_prefix('"') else {
+                        let mut after_lparen = after_lparen.trim_start();
+                        let manifest_rooted = if let Some(c) = after_lparen.strip_prefix("concat!(") {
+                            let Some(c) = c.trim_start().strip_prefix("env!(\"CARGO_MANIFEST_DIR\")") else { continue };
+                            let Some(c) = c.trim_start().strip_prefix(',') else { continue };
+                            after_lparen = c.trim_start();
+                            true
+                        } else {
+                            false
+                        };
+                        let Some(after_quote) = after_lparen.strip_prefix('"') else {
                             continue;
                         };
                         let Some(end_quote) = after_quote.find('"') else { continue };
-                        let rel = &after_quote[..end_quote];
-                        if let Some(norm) = normalize_rel(root, &dir.join(rel)) {
+                        let rel = after_quote[..end_quote].trim_start_matches('/');
+                        let path = if manifest_rooted { root.join(rel) } else { dir.join(rel) };
+                        if let Some(norm) = normalize_rel(root, &path) {
                             found.push(norm);
                         }
                         rest = &after_quote[end_quote + 1..];
