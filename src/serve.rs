@@ -651,19 +651,63 @@ impl Keys {
     }
 }
 
-/// GGUF models under `dir` and two folder levels below it, as (name relative to `dir` with `/` separators, path,
-/// bytes over all shards), sorted by name; see `models`.
+/// Whether `p` is an EXL3 checkpoint directory: a directory holding a safetensors checkpoint (`config.json` or
+/// `quantization_config.json` beside at least one `.safetensors`, or `model.safetensors.index.json`), not a
+/// GGUF-only folder.
+pub fn is_exl3_dir(p: &Path) -> bool {
+    if !p.is_dir() { return false; }
+    if p.join("model.safetensors.index.json").is_file() { return true; }
+    if !p.join("config.json").is_file() && !p.join("quantization_config.json").is_file() { return false; }
+    std::fs::read_dir(p).is_ok_and(|rd| rd.flatten().any(|e| {
+        let f = e.path();
+        f.is_file() && f.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("safetensors"))
+    }))
+}
+
+/// Total bytes of every `.safetensors` file under `p`, including shards and sidecars in subdirectories.
+fn safetensors_bytes(p: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut dirs = vec![p.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let f = e.path();
+            if ft.is_dir() {
+                dirs.push(f);
+            } else if ft.is_file() && f.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("safetensors")) {
+                total = total.saturating_add(e.metadata().map_or(0, |m| m.len()));
+            }
+        }
+    }
+    total
+}
+
+/// GGUF models and EXL3 checkpoint directories under `dir` and two folder levels below it, as (name relative to
+/// `dir` with `/` separators for GGUF files, directory name for EXL3 checkpoints; path; bytes over all shards or
+/// `.safetensors` files), sorted by name; see `models`.
 pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
-    let (mut files, mut dirs) = (Vec::new(), vec![(dir.to_path_buf(), 0)]);
+    let (mut files, mut exl3, mut dirs) = (Vec::new(), Vec::new(), vec![(dir.to_path_buf(), 0)]);
     while let Some((d, depth)) = dirs.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for p in rd.flatten().map(|e| e.path()) {
-            if p.is_dir() { if depth < 2 { dirs.push((p, depth + 1)); } continue; }
+            if p.is_dir() {
+                if depth < 2 {
+                    if is_exl3_dir(&p) {
+                        let id = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned();
+                        exl3.push((id, p.clone(), safetensors_bytes(&p)));
+                    } else {
+                        dirs.push((p, depth + 1));
+                    }
+                }
+                continue;
+            }
             let id = p.strip_prefix(dir).unwrap_or(&p).to_string_lossy().replace('\\', "/");
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
     let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1)).collect();
+    out.extend(exl3);
     out.sort();
     out
 }
@@ -679,6 +723,88 @@ fn loads(p: &Path) -> bool {
         && s("general.architecture").is_some_and(crate::config::is_supported_arch)
         && crate::tokenizer::Tokenizer::supports_gguf(&g)
         && !g.is_mtp_head()
+}
+
+#[cfg(test)]
+mod model_discovery_tests {
+    use super::{is_exl3_dir, list_models};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("strata-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn write(path: &Path, bytes: usize) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![0u8; bytes]).unwrap();
+    }
+
+    #[test]
+    fn list_models_includes_exl3_dirs_beside_gguf_files() {
+        let tmp = TempDir::new("list-exl3");
+        let root = tmp.0.as_path();
+        write(&root.join("a.gguf"), 3);
+        // EXL3 sharded checkpoint with a recursive safetensors sidecar; non-safetensors files are not counted.
+        write(&root.join("exl3-b/config.json"), 2);
+        write(&root.join("exl3-b/model-00001-of-00002.safetensors"), 5);
+        write(&root.join("exl3-b/model-00002-of-00002.safetensors"), 7);
+        write(&root.join("exl3-b/sidecars/extra.safetensors"), 4);
+        write(&root.join("exl3-b/sidecars/ignore.bin"), 9);
+        write(&root.join("exl3-b/notes.txt"), 11);
+        // Index-only marker is enough to discover the checkpoint; all recursive safetensors bytes count.
+        write(&root.join("indexed/model.safetensors.index.json"), 2);
+        write(&root.join("indexed/model-00001-of-00001.safetensors"), 11);
+        // Ordinary and empty directories are ignored.
+        write(&root.join("ordinary/readme.txt"), 1);
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+
+        assert!(is_exl3_dir(&root.join("exl3-b")));
+        assert!(is_exl3_dir(&root.join("indexed")));
+        assert!(!is_exl3_dir(&root.join("ordinary")));
+        assert!(!is_exl3_dir(&root.join("empty")));
+
+        let got: Vec<_> = list_models(root).into_iter().map(|(id, p, n)| (id, p.strip_prefix(root).unwrap().to_path_buf(), n)).collect();
+        assert_eq!(got, [
+            ("a.gguf".into(), PathBuf::from("a.gguf"), 3),
+            ("exl3-b".into(), PathBuf::from("exl3-b"), 16),
+            ("indexed".into(), PathBuf::from("indexed"), 11),
+        ]);
+    }
+
+    #[test]
+    fn is_exl3_dir_requires_checkpoint_markers() {
+        let tmp = TempDir::new("is-exl3");
+        let root = tmp.0.as_path();
+        write(&root.join("config-only/config.json"), 2);
+        write(&root.join("weights-only/model.safetensors"), 4);
+        write(&root.join("gguf-only/model.gguf"), 4);
+        write(&root.join("config-and-weights/config.json"), 2);
+        write(&root.join("config-and-weights/model.safetensors"), 4);
+        write(&root.join("quant-config/quantization_config.json"), 2);
+        write(&root.join("quant-config/model.safetensors"), 4);
+        write(&root.join("index-only/model.safetensors.index.json"), 2);
+
+        assert!(!is_exl3_dir(&root.join("config-only")));
+        assert!(!is_exl3_dir(&root.join("weights-only")));
+        assert!(!is_exl3_dir(&root.join("gguf-only")));
+        assert!(is_exl3_dir(&root.join("config-and-weights")));
+        assert!(is_exl3_dir(&root.join("quant-config")));
+        assert!(is_exl3_dir(&root.join("index-only")));
+        assert!(!is_exl3_dir(&root.join("config-and-weights/model.safetensors")));
+        assert!(!is_exl3_dir(&root.join("missing")));
+    }
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
