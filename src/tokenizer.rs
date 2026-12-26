@@ -2,7 +2,7 @@
 
 use crate::gguf::Gguf;
 use anyhow::{Context, anyhow, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokenizers::decoders::byte_level::ByteLevel as ByteLevelDecoder;
 use tokenizers::models::bpe::BPE;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
@@ -52,10 +52,33 @@ pub struct Tokenizer {
     bos: Option<u32>,
     /// Control and user-defined tokens (types 3 and 4).
     special: Vec<bool>,
+    /// HuggingFace added tokens: their content is literal text rather than byte-level BPE.
+    added: HashSet<u32>,
     /// Gemma 4 vocabulary: U+2581 for a space, `<0xXX>` for a byte.
     spm: bool,
     bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
     gbytes: std::sync::OnceLock<std::sync::Arc<Vec<Vec<u8>>>>,
+}
+
+/// `path` if it is a valid JSON file, `None` when it does not exist.
+fn read_json(path: &std::path::Path) -> anyhow::Result<Option<serde_json::Value>> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).with_context(|| format!("invalid JSON {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+/// A token id from a numeric id or token string in `tokenizer_config.json`.
+fn config_token_id(v: &serde_json::Value, inner: &tokenizers::Tokenizer) -> Option<u32> {
+    let n = inner.get_vocab_size(true) as u64;
+    match v {
+        serde_json::Value::String(s) => inner.token_to_id(s),
+        serde_json::Value::Number(x) => x.as_u64().filter(|&id| id < n).map(|id| id as u32),
+        serde_json::Value::Object(o) => o.get("id").and_then(|x| x.as_u64()).filter(|&id| id < n).map(|id| id as u32)
+            .or_else(|| o.get("content").and_then(|x| x.as_str()).and_then(|s| inner.token_to_id(s))),
+        _ => None,
+    }
 }
 
 /// The BOS id when the GGUF asks for one at the start of a prompt.
@@ -127,7 +150,7 @@ impl Tokenizer {
             let mut eos = vec![8186, 8187];
             if g.get("kazet.variant")?.as_str() == Some("chat") { eos.extend([8183, 8184, 8185]); }
             return Ok(Self { inner, eos, bos: None,
-                special: (0..vocab).map(|id| id >= 8183).collect(), spm: false,
+                special: (0..vocab).map(|id| id >= 8183).collect(), added: Default::default(), spm: false,
                 bytes: Default::default(), gbytes: Default::default() });
         }
         let model = g.get("tokenizer.ggml.model")?.as_str().unwrap_or("");
@@ -192,7 +215,59 @@ impl Tokenizer {
                 if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
             }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: false, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, added: Default::default(), spm: false, bytes: Default::default(), gbytes: Default::default() })
+    }
+
+    /// HuggingFace `tokenizer.json` (byte-level BPE, preserving its pre-tokenizer, decoder, merges and
+    /// added tokens) with special flags from `tokenizer_config.json`/`tokenizer.json`, EOS ids from
+    /// `generation_config.json` plus `<|im_end|>`/`<|endoftext|>`, and BOS only when configured.
+    pub fn from_hf_dir(dir: &std::path::Path) -> anyhow::Result<Tokenizer> {
+        let path = dir.join("tokenizer.json");
+        let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let inner: tokenizers::Tokenizer = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid HuggingFace tokenizer {}", path.display()))?;
+        let n = inner.get_vocab_size(true);
+        let mut special = vec![false; n];
+        let mut added: HashSet<u32> = HashSet::new();
+        for (&id, token) in inner.get_added_tokens_decoder().iter() {
+            added.insert(id);
+            if token.special && (id as usize) < n { special[id as usize] = true; }
+        }
+        let config = read_json(&dir.join("tokenizer_config.json"))?.unwrap_or(serde_json::Value::Null);
+        let mut config_ids: HashMap<&str, u32> = HashMap::new();
+        if let Some(decoder) = config.get("added_tokens_decoder").and_then(|v| v.as_object()) {
+            for (key, v) in decoder {
+                let id = key.parse::<u32>().ok()
+                    .or_else(|| v.get("id").and_then(|x| x.as_u64()).map(|x| x as u32))
+                    .or_else(|| v.get("content").and_then(|x| x.as_str()).and_then(|s| inner.token_to_id(s)));
+                let Some(id) = id else { continue };
+                if let Some(content) = v.get("content").and_then(|x| x.as_str()) { config_ids.insert(content, id); }
+                if v.get("special").and_then(|x| x.as_bool()) == Some(true) && (id as usize) < n {
+                    special[id as usize] = true;
+                }
+            }
+        }
+        let mut eos: Vec<u32> = Vec::new();
+        let generation = read_json(&dir.join("generation_config.json"))?.unwrap_or(serde_json::Value::Null);
+        if let Some(v) = generation.get("eos_token_id") {
+            let mut push = |id: Option<u32>| {
+                if let Some(id) = id && !eos.contains(&id) { eos.push(id); }
+            };
+            match v.as_array() {
+                Some(a) => for x in a {
+                    push(x.as_u64().map(|x| x as u32).or_else(|| x.as_str().and_then(|s| inner.token_to_id(s))));
+                },
+                None => push(v.as_u64().map(|x| x as u32).or_else(|| v.as_str().and_then(|s| inner.token_to_id(s)))),
+            }
+        }
+        for t in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = inner.token_to_id(t).or_else(|| config_ids.get(t).copied()) && !eos.contains(&id) {
+                eos.push(id);
+            }
+        }
+        let add_bos_token = config.get("add_bos_token").is_some_and(|v| v.as_bool() == Some(true) || v.as_u64() == Some(1));
+        let bos = add_bos_token.then(|| config.get("bos_token").and_then(|v| config_token_id(v, &inner))).flatten();
+        Ok(Tokenizer { inner, eos, bos, special, added, spm: false, bytes: Default::default(), gbytes: Default::default() })
     }
 
     /// Gemma 4: SPM-style BPE. Spaces become U+2581, merges run over each newline-free run of raw UTF-8, unknown bytes fall back to <0xXX>.
@@ -227,7 +302,7 @@ impl Tokenizer {
         for t in ["<turn|>", "<eos>"] {
             if let Some(id) = inner.token_to_id(t) && !eos.contains(&id) { eos.push(id); }
         }
-        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, spm: true, bytes: Default::default(), gbytes: Default::default() })
+        Ok(Tokenizer { inner, eos, bos: add_bos(g), special, added: Default::default(), spm: true, bytes: Default::default(), gbytes: Default::default() })
     }
 
     pub fn token_id(&self, t: &str) -> Option<u32> { self.inner.token_to_id(t) }
@@ -261,7 +336,7 @@ impl Tokenizer {
 
     fn bytes_of(&self, id: u32) -> Vec<u8> {
         let Some(t) = self.inner.id_to_token(id) else { return vec![] };
-        if self.is_special(id) { return t.into_bytes(); }
+        if self.is_special(id) || self.added.contains(&id) { return t.into_bytes(); }
         if self.spm {
             if let Some(h) = t.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')) && let Ok(b) = u8::from_str_radix(h, 16) { return vec![b]; }
             return t.replace('\u{2581}', " ").into_bytes();
@@ -400,5 +475,113 @@ mod tests {
             assert_eq!(tok.encode_special(&prompt, true).unwrap(), want, "long prompt");
         }
         assert_eq!(tok.eos_ids().first(), Some(&2));
+    }
+
+    #[test]
+    fn from_hf_dir_matches_qwen4_checkpoint() {
+        let dir = std::env::var_os("STRATA_TEST_QWEN4_HF_DIR").map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw"));
+        if !dir.join("tokenizer.json").is_file() {
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("SKIPPED from_hf_dir_matches_qwen4_checkpoint: {} not found\n", dir.display()));
+            return;
+        }
+        let tok = super::Tokenizer::from_hf_dir(&dir).unwrap();
+        let reference = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        assert_eq!(tok.vocab_size(), reference.get_vocab_size(true));
+        for (s, id) in [("<|im_start|>", 248045u32), ("<|im_end|>", 248046), ("<think>", 248068), ("</think>", 248069)] {
+            assert_eq!(tok.token_id(s), Some(id));
+            assert!(tok.is_special(id));
+            assert_eq!(tok.token_bytes(id), s.as_bytes());
+            assert!(tok.grammar_bytes()[id as usize].is_empty());
+        }
+        assert_eq!(tok.token_id("<|endoftext|>"), Some(248044));
+        assert_eq!(tok.token_id("<|fim_prefix|>"), Some(248060));
+        assert!(!tok.is_special(248060));
+        assert_eq!(tok.token_bytes(248060), b"<|fim_prefix|>");
+        assert!(!tok.grammar_bytes()[248060].is_empty());
+        assert_eq!(tok.eos_ids(), vec![248046, 248044]);
+        assert_eq!(tok.bos, None);
+        let prompt = "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n<think>2+2=4.</think>\n4<|im_end|>";
+        let ids = tok.encode(prompt).unwrap();
+        assert_eq!(ids, reference.encode(prompt, false).unwrap().get_ids());
+        for id in [248045, 248046, 248068, 248069] { assert!(ids.contains(&id), "missing {id} in {ids:?}"); }
+        assert_eq!(tok.decode(&ids).unwrap(), prompt);
+        assert_eq!(tok.encode_special(prompt, true).unwrap(), ids);
+        for s in [
+            "The capital of France is Paris.",
+            "Hello world! I'm testing   whitespace\n\n\tand tabs.",
+            "Grüße aus München – naïve café, déjà vu.",
+            "东京是日本的首都。北京是中国的首都。",
+            "emoji 🚀🔥👍🏽 and symbols ∑∫√≈ ≠ ±",
+            "fn main() {\n    println!(\"{}\", 12345 + 0x7f);\n}\n",
+        ] {
+            let ours = tok.encode(s).unwrap();
+            let want = reference.encode(s, false).unwrap().get_ids().to_vec();
+            assert_eq!(ours, want, "encode {s:?}");
+            assert_eq!(tok.decode(&ours).unwrap(), s, "decode {s:?}");
+        }
+    }
+
+    #[test]
+    fn from_hf_dir_synthetic_config_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("strata_hf_tokenizer_{}_{}",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let added = |id: u32, content: &str, special: bool| serde_json::json!({
+            "id": id, "content": content, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special
+        });
+        let decoder_entry = |content: &str, special: bool| serde_json::json!({
+            "content": content, "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": special
+        });
+        let tokenizer_json = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null,
+            "added_tokens": [
+                added(2, "<|bos|>", true), added(3, "<|eos|>", false), added(4, "hi", false),
+                added(5, "<|endoftext|>", true), added(6, "é", false)
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": true},
+            "model": {
+                "type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false, "ignore_merges": false,
+                "vocab": {"a": 0, "b": 1}, "merges": []
+            }
+        });
+        let tokenizer_config = serde_json::json!({
+            "add_bos_token": true, "bos_token": "<|bos|>", "eos_token": "<|eos|>",
+            "added_tokens_decoder": {
+                "2": decoder_entry("<|bos|>", true), "3": decoder_entry("<|eos|>", true),
+                "4": decoder_entry("hi", false), "5": decoder_entry("<|endoftext|>", true),
+                "6": decoder_entry("é", false)
+            }
+        });
+        let generation_config = serde_json::json!({"eos_token_id": 3});
+        std::fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&tokenizer_json).unwrap()).unwrap();
+        std::fs::write(dir.join("tokenizer_config.json"), serde_json::to_vec(&tokenizer_config).unwrap()).unwrap();
+        std::fs::write(dir.join("generation_config.json"), serde_json::to_vec(&generation_config).unwrap()).unwrap();
+        let tok = super::Tokenizer::from_hf_dir(&dir).unwrap();
+        let result = (|| {
+            assert_eq!(tok.vocab_size(), 7);
+            assert!(tok.is_special(2));
+            assert!(tok.is_special(3)); // marked only in tokenizer_config.json
+            assert!(!tok.is_special(4));
+            assert!(tok.is_special(5));
+            assert!(!tok.is_special(6));
+            assert_eq!(tok.eos_ids(), vec![3, 5]);
+            assert_eq!(tok.bos, Some(2));
+            assert_eq!(tok.encode("a").unwrap(), [0]);
+            assert_eq!(tok.encode_special("a", false).unwrap(), [0]);
+            assert_eq!(tok.encode("a<|bos|>hi<|endoftext|>").unwrap(), vec![0, 2, 4, 5]);
+            assert_eq!(tok.encode_special("a<|bos|>hi<|endoftext|>", true).unwrap(), vec![2, 0, 2, 4, 5]);
+            assert_eq!(tok.decode(&[0, 2, 4, 5]).unwrap(), "a<|bos|>hi<|endoftext|>");
+            assert_eq!(tok.token_bytes(6), "é".as_bytes());
+            assert!(tok.grammar_bytes()[2].is_empty());
+            assert_eq!(tok.grammar_bytes()[6], "é".as_bytes());
+            assert_eq!(tok.token_bytes(4), b"hi");
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 }
