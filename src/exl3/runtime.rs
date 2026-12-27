@@ -11,6 +11,7 @@ use crate::exl3::trellis::{forward_cpu, reconstruct_exl3, TrellisView};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `AUTO_RECONSTRUCT_THRESHOLD` from `EXL3_RUNTIME_AND_TESTS.md`: rows at or below this use fused dequant-GEMV,
 /// above it a reconstructed dense GEMM is cheaper.
@@ -104,6 +105,66 @@ pub fn inspect_linear(store: &TensorStore, key: &str) -> Result<LinearMeta> {
     })
 }
 
+/// Storage for a module's trellis words: either a mapped zero-copy view into a shared safetensors store, or an
+/// owned copy (unaligned mappings, big-endian hosts, synthetic/test data).
+#[derive(Clone)]
+pub enum TrellisBacking {
+    Owned(Vec<i16>),
+    Mapped { store: Arc<TensorStore>, tensor: String, words: usize },
+}
+
+impl std::fmt::Debug for TrellisBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(v) => f.debug_tuple("Owned").field(&v.len()).finish(),
+            Self::Mapped { tensor, words, .. } => {
+                f.debug_struct("Mapped").field("tensor", tensor).field("words", words).finish()
+            }
+        }
+    }
+}
+
+impl From<Vec<i16>> for TrellisBacking {
+    fn from(v: Vec<i16>) -> Self { Self::Owned(v) }
+}
+
+impl TrellisBacking {
+    /// Build backing for `tensor` without copying when the mmap mapping is aligned little-endian.
+    pub fn from_store(store: &Arc<TensorStore>, tensor: &str) -> Result<Self> {
+        let info = store.info(tensor).ok_or_else(|| anyhow::anyhow!("missing tensor {tensor}"))?;
+        if info.dtype != Dtype::I16 && info.dtype != Dtype::U16 {
+            bail!("{tensor}: expected I16/U16, got {:?}", info.dtype);
+        }
+        let words = info.nbytes() / 2;
+        if store.i16_slice_opt(tensor)?.is_some() {
+            Ok(Self::Mapped { store: store.clone(), tensor: tensor.to_string(), words })
+        } else {
+            Ok(Self::Owned(store.read_i16(tensor)?))
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Mapped { words, .. } => *words,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn as_slice(&self) -> &[i16] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped { store, tensor, .. } => {
+                store.i16_slice(tensor).expect("mapped trellis tensor remains aligned and mapped")
+            }
+        }
+    }
+
+    /// Whether this backing is a zero-copy mmap view.
+    pub fn is_mapped(&self) -> bool { matches!(self, Self::Mapped { .. }) }
+}
+
 /// One loaded EXL3 linear layer. `trellis` stays in rotated tile form; forward decodes on the fly.
 #[derive(Clone, Debug)]
 pub struct Exl3Linear {
@@ -113,7 +174,7 @@ pub struct Exl3Linear {
     pub cb: Codebook,
     pub rate: KRate,
     pub trellis_shape: [usize; 3],
-    pub trellis: Vec<i16>,
+    pub trellis: TrellisBacking,
     pub suh: Vec<f32>,
     pub svh: Vec<f32>,
     pub bias: Option<Vec<f32>>,
@@ -122,10 +183,24 @@ pub struct Exl3Linear {
 }
 
 impl Exl3Linear {
-    /// Load one `{key}` module from a safetensors store; markers are presence-only and mutually exclusive.
+    /// Load one `{key}` module from a safetensors store (copies trellis); markers are presence-only and mutually
+    /// exclusive.
     pub fn from_store(store: &TensorStore, key: &str) -> Result<Self> {
         let meta = inspect_linear(store, key)?;
         let trellis = store.read_i16(&format!("{key}.trellis"))?;
+        Self::from_parts(store, meta, TrellisBacking::Owned(trellis))
+    }
+
+    /// Load one `{key}` module from a shared store, mapping trellis words zero-copy when alignment allows.
+    pub fn from_store_shared(store: &Arc<TensorStore>, key: &str) -> Result<Self> {
+        let meta = inspect_linear(store, key)?;
+        let tensor = format!("{key}.trellis");
+        let trellis = TrellisBacking::from_store(store, &tensor)?;
+        Self::from_parts(store, meta, trellis)
+    }
+
+    fn from_parts(store: &TensorStore, meta: LinearMeta, trellis: TrellisBacking) -> Result<Self> {
+        let key = meta.key.as_str();
         let expand = |suffix: &str, legacy_suffix: &str, base: f32, out_features: usize| -> Result<Vec<f32>> {
             let name = format!("{key}.{suffix}");
             if store.contains(&name) {
@@ -215,8 +290,11 @@ impl Exl3Linear {
         Ok(())
     }
 
+    /// Trellis payload words (zero-copy when mapped).
+    pub fn trellis(&self) -> &[i16] { self.trellis.as_slice() }
+
     pub fn view(&self) -> Result<TrellisView<'_>> {
-        TrellisView::new(&self.trellis_shape, &self.trellis)
+        TrellisView::new(&self.trellis_shape, self.trellis())
     }
 
     /// Bytes stored for this module (trellis words + f32 scales/bias at runtime).
@@ -688,7 +766,7 @@ pub fn inspect_token_embedding(store: &TensorStore, key: &str) -> Result<TokenEm
 pub struct Exl3Model {
     pub root: std::path::PathBuf,
     pub manifest: Exl3Manifest,
-    pub store: TensorStore,
+    pub store: Arc<TensorStore>,
     /// Sorted keys of every `*.trellis` module in the checkpoint.
     pub linear_keys: Vec<String>,
     /// Distinct codebooks observed across module headers (for codebook LUT accounting).
@@ -704,7 +782,7 @@ impl Exl3Model {
             bail!("EXL3 model needs a checkpoint directory with a manifest, got file {}", root.display());
         }
         let manifest_result = Exl3Manifest::open(&root);
-        let store = TensorStore::open(&root).with_context(|| format!("opening EXL3 shards in {}", root.display()))?;
+        let store = Arc::new(TensorStore::open(&root).with_context(|| format!("opening EXL3 shards in {}", root.display()))?);
         let manifest = match manifest_result {
             Ok(m) => m,
             Err(err) => match Exl3Manifest::from_safetensors_metadata(&store, None)? {
@@ -748,7 +826,7 @@ impl Exl3Model {
     pub fn token_embedding(&self) -> Option<&TokenEmbedding> { self.token_embedding.as_ref() }
 
     pub fn linear(&self, key: &str) -> Result<Exl3Linear> {
-        Exl3Linear::from_store(&self.store, key)
+        Exl3Linear::from_store_shared(&self.store, key)
     }
 
     /// Standardized EXL3-KFC sidecar files found beside the backbone shards (MTP, vision, n-gram/PLE).

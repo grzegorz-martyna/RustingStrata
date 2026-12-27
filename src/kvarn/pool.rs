@@ -216,7 +216,13 @@ impl TilePool {
             self.nodes[node].refs += 1;
             handle.nodes.push(node);
             if (i + 1) % group == 0 {
-                let tile = self.ensure_tile(node)?;
+                let tile = match self.ensure_tile(node) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.abort_release(handle);
+                        return Err(e);
+                    }
+                };
                 self.tiles[tile as usize].as_mut().unwrap().refs += 1;
                 handle.tiles.push(tile);
             }
@@ -253,7 +259,13 @@ impl TilePool {
             self.nodes[node].refs += 1;
             handle.nodes.push(node);
             if (i + 1) % group == 0 {
-                let tile = self.ensure_tile(node)?;
+                let tile = match self.ensure_tile(node) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        self.abort_release(handle);
+                        return Err(e);
+                    }
+                };
                 self.tiles[tile as usize].as_mut().unwrap().refs += 1;
                 handle.tiles.push(tile);
             }
@@ -340,7 +352,6 @@ impl TilePool {
         t.v.clear();
         t.idle = false;
         t.generation = t.generation.wrapping_add(1);
-        if !self.free.contains(&id) { self.free.push(id); }
         Some(id)
     }
 
@@ -675,6 +686,47 @@ mod tests {
         assert!(p.allocated() <= 2);
         assert_eq!(h3.tiles.len(), 1);
         p.release(h3);
+    }
+
+    #[test]
+    fn capacity_eviction_reuses_the_victim_without_duplicating_free_slots() {
+        let mut p = pool(parse("kvarn4").unwrap(), 2);
+        let t1: Vec<u32> = (0..128).map(|i| i).collect();
+        let t2: Vec<u32> = (0..128).map(|i| 500 + i).collect();
+        let t3: Vec<u32> = (0..128).map(|i| 900 + i).collect();
+        let t4: Vec<u32> = (0..128).map(|i| 1300 + i).collect();
+        let h1 = p.acquire(&t1).unwrap();
+        p.release(h1);
+        let h2 = p.acquire(&t2).unwrap();
+        p.release(h2);
+        let h3 = p.acquire(&t3).unwrap();
+        let h4 = p.acquire(&t4).unwrap();
+        assert_ne!(h3.tiles[0], h4.tiles[0], "evicted slot must not stay on the free list");
+        assert_eq!(p.allocated(), 2);
+        assert_eq!(p.tile_meta(h3.tiles[0]).unwrap().refs, 1);
+        assert_eq!(p.tile_meta(h4.tiles[0]).unwrap().refs, 1);
+        p.release(h3);
+        p.release(h4);
+    }
+
+    #[test]
+    fn failed_acquire_rolls_back_partial_refs_and_tiles() {
+        let mut p = pool(parse("kvarn4").unwrap(), 1);
+        let tokens: Vec<u32> = (0..256).map(|i| 41 + i).collect();
+        // Second group boundary cannot allocate: the whole partial handle must roll back.
+        assert!(p.acquire(&tokens).is_err());
+        assert_eq!(p.allocated(), 1);
+        assert_eq!(p.idle_count(), 0);
+        let meta = p.tile_meta(0).unwrap();
+        assert_eq!(meta.refs, 0);
+        assert_eq!(p.tiles[0].as_ref().unwrap().refs, 0);
+        assert_eq!(p.nodes[0].refs, 0);
+        assert!(p.nodes.iter().all(|n| n.refs == 0), "node refs leaked after failed acquire");
+        assert_eq!(p.free, vec![0]);
+        // The recycled slot is fully usable for a fresh prefix.
+        let h = p.acquire(&tokens[..128]).unwrap();
+        assert_eq!(h.tiles, vec![0]);
+        p.release(h);
     }
 
     #[test]

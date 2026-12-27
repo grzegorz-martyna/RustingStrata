@@ -164,10 +164,10 @@ pub fn plan_kernel(linear: &Exl3Linear, ragged: Option<&RaggedExperts>, expert_i
         rate,
         codebook,
     };
-    if linear.trellis.len() < plan.needed_words() {
+    if linear.trellis().len() < plan.needed_words() {
         bail!(
             "{}: trellis payload has {} words, expert {} needs {} (offset {} + {} tiles x {} words)",
-            linear.key, linear.trellis.len(), expert_idx, plan.needed_words(), word_offset, shape_stride, wpt
+            linear.key, linear.trellis().len(), expert_idx, plan.needed_words(), word_offset, shape_stride, wpt
         );
     }
     Ok(plan)
@@ -179,10 +179,10 @@ pub fn expert_trellis<'a>(linear: &'a Exl3Linear, plan: &KernelPlan) -> Result<T
     let end = start.checked_add(plan.shape_stride.checked_mul(plan.words_per_tile)
         .ok_or_else(|| anyhow::anyhow!("{}: expert payload overflow", linear.key))?)
         .ok_or_else(|| anyhow::anyhow!("{}: expert payload overflow", linear.key))?;
-    if end > linear.trellis.len() {
-        bail!("{}: expert payload range {start}..{end} exceeds {} trellis words", linear.key, linear.trellis.len());
+    if end > linear.trellis().len() {
+        bail!("{}: expert payload range {start}..{end} exceeds {} trellis words", linear.key, linear.trellis().len());
     }
-    TrellisView::new(&[plan.tiles_k, plan.tiles_n, plan.words_per_tile], &linear.trellis[start..end])
+    TrellisView::new(&[plan.tiles_k, plan.tiles_n, plan.words_per_tile], &linear.trellis()[start..end])
 }
 
 /// Compute backend seam: the CPU implementation is the bit-exact reference; CUDA implements the same trait.
@@ -295,7 +295,7 @@ mod tests {
             cb,
             rate,
             trellis_shape: [tiles_k, tiles_n, rate.words_per_tile()],
-            trellis,
+            trellis: trellis.into(),
             suh: vec![1.0; k],
             svh: vec![1.0; n],
             bias: None,

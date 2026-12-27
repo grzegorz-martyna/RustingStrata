@@ -91,10 +91,11 @@ fn sample_words(linear: &Exl3Linear, plan: &KernelPlan) -> u64 {
         *h ^= v;
         *h = h.wrapping_mul(0x100_0000_01b3);
     };
-    let words = linear.trellis.len().min(plan.needed_words());
+    let trellis = linear.trellis();
+    let words = trellis.len().min(plan.needed_words());
     if words > 0 {
         for i in [0, words / 3, words / 2, words * 2 / 3, words - 1] {
-            mix(&mut h, linear.trellis[i] as u16 as u64);
+            mix(&mut h, trellis[i] as u16 as u64);
         }
         mix(&mut h, words as u64);
     }
@@ -169,7 +170,7 @@ impl<'a> Exl3CudaBackend<'a> {
             Ok(buf)
         };
         let mut trellis_le = Vec::with_capacity(trellis_bytes);
-        for &w in &linear.trellis[..words] {
+        for &w in &linear.trellis()[..words] {
             trellis_le.extend_from_slice(&(w as u16).to_le_bytes());
         }
         let trellis = alloc_upload(trellis_bytes, &mut |v| v.copy_from_slice(&trellis_le))?;
@@ -195,8 +196,8 @@ impl<'a> Exl3CudaBackend<'a> {
     fn device_linear(&self, linear: &Exl3Linear, ragged: Option<&RaggedExperts>, plan: &KernelPlan) -> Result<Arc<DeviceLinear>> {
         let key = CacheKey {
             key: linear.key.clone(),
-            trellis_ptr: linear.trellis.as_ptr() as usize,
-            trellis_len: linear.trellis.len(),
+            trellis_ptr: linear.trellis().as_ptr() as usize,
+            trellis_len: linear.trellis().len(),
             sample: sample_words(linear, plan),
             ragged_ptr: ragged.map_or(0, |r| r.entries().as_ptr() as usize),
             ragged_len: ragged.map_or(0, |r| r.len()),

@@ -389,6 +389,29 @@ impl TensorStore {
         Ok(self.shards[*si].bytes_of(info).chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
     }
 
+    /// Zero-copy little-endian aligned view of an I16/U16 tensor payload. `None` when the mapping is unaligned
+    /// (or the host is big-endian), in which case callers copy with [`read_i16`](Self::read_i16).
+    pub fn i16_slice_opt(&self, name: &str) -> Result<Option<&[i16]>> {
+        let (si, info) = self.index.get(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        if info.dtype != Dtype::I16 && info.dtype != Dtype::U16 {
+            bail!("{name}: expected I16/U16, got {:?}", info.dtype);
+        }
+        let bytes = self.shards[*si].bytes_of(info);
+        if !cfg!(target_endian = "little") || bytes.len() % 2 != 0 || (bytes.as_ptr() as usize) % 2 != 0 {
+            return Ok(None);
+        }
+        // SAFETY: the mmap lives as long as `self`, the range is in-bounds, 2-byte aligned and little-endian;
+        // I16/U16 bit patterns are valid `i16` values.
+        let words = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<i16>(), bytes.len() / 2) };
+        Ok(Some(words))
+    }
+
+    /// Zero-copy view or a clear error when the tensor is unaligned/not I16.
+    pub fn i16_slice(&self, name: &str) -> Result<&[i16]> {
+        self.i16_slice_opt(name)?
+            .ok_or_else(|| anyhow::anyhow!("{name}: tensor mapping is not 2-byte aligned little-endian"))
+    }
+
     pub fn read_u16(&self, name: &str) -> Result<Vec<u16>> {
         Ok(self.read_i16(name)?.into_iter().map(|v| v as u16).collect())
     }
