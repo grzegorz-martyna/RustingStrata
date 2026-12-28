@@ -1,7 +1,8 @@
 //! CUDA EXL3 backend: fused trellis dequant-GEMV/GEMM plus the input/output `H_128` transforms.
 //!
 //! The kernels live in their own NVRTC module (`exl3_kernels.cu`) so the core `kernels.cu` module and its kernel
-//! count stay unchanged. `Exl3CudaBackend` borrows a live [`Gpu`] and implements the shared [`Exl3Backend`] seam.
+//! count stay unchanged. `Exl3CudaBackend` borrows a live [`Gpu`] or owns an `Arc<Gpu>` and implements the shared
+//! [`Exl3Backend`] seam.
 //! Ragged mixed-K expert tables are uploaded as-is (`[expert_ptr, k_rate, codebook_id, shape_stride]`) and the
 //! kernel derives each expert's own payload offset, so no expert is padded to the widest rate.
 
@@ -15,8 +16,12 @@ use anyhow::{Context, Result, bail};
 use cudarc::driver::{CudaFunction, PushKernelArg};
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Default byte budget for the uploaded `DeviceLinear` cache (1 GiB).
+const DEFAULT_CACHE_BUDGET_BYTES: usize = 1 << 30;
 
 /// The complete device source for the EXL3 kernel module: injected `tensor_core_perm_inverse` lookup table and the
 /// exact `fp32` `1/sqrt(128)` constant, followed by the kernels.
@@ -108,18 +113,175 @@ fn sample_words(linear: &Exl3Linear, plan: &KernelPlan) -> u64 {
     h
 }
 
-/// CUDA EXL3 backend bound to one [`Gpu`]. Device weight buffers are cached per module/expert and accounted exactly;
-/// activation workspace is allocated per call (`m * (k + n) * 4` bytes) and freed on return.
+/// Either a borrowed or owned handle to a live [`Gpu`], so the backend can be either scoped or `'static`.
+enum GpuRef<'a> {
+    Borrowed(&'a Gpu),
+    Owned(Arc<Gpu>),
+}
+
+impl Deref for GpuRef<'_> {
+    type Target = Gpu;
+    fn deref(&self) -> &Gpu {
+        match self {
+            GpuRef::Borrowed(g) => g,
+            GpuRef::Owned(g) => g,
+        }
+    }
+}
+
+/// Parse `STRATA_EXL3_GPU_CACHE_MB` into a byte budget; positive MiB only, otherwise `None`.
+fn parse_cache_budget_mb(value: Option<&str>) -> Option<usize> {
+    let mb: usize = value?.trim().parse().ok()?;
+    (mb > 0).then(|| mb.saturating_mul(1 << 20))
+}
+
+fn cache_budget_from_mb_str(value: Option<&str>) -> usize {
+    parse_cache_budget_mb(value).unwrap_or(DEFAULT_CACHE_BUDGET_BYTES)
+}
+
+fn default_cache_budget_bytes() -> usize {
+    let value = std::env::var("STRATA_EXL3_GPU_CACHE_MB").ok();
+    cache_budget_from_mb_str(value.as_deref())
+}
+
+/// Pure LRU eviction planner: given `(key, bytes, last_use)` entries, return the least-recently-used keys to drop
+/// before inserting `incoming_bytes` under `budget`. An entry larger than the whole budget is still allowed: all
+/// other entries are evicted and the incoming upload proceeds.
+fn plan_evictions<K: Clone>(entries: &[(K, usize, u64)], incoming_bytes: usize, budget: usize) -> Vec<K> {
+    let used = entries.iter().fold(0usize, |acc, (_, bytes, _)| acc.saturating_add(*bytes));
+    if used.saturating_add(incoming_bytes) <= budget {
+        return Vec::new();
+    }
+    let mut order: Vec<&(K, usize, u64)> = entries.iter().collect();
+    order.sort_by_key(|(_, _, last_use)| *last_use);
+    let mut used = used;
+    let mut evict = Vec::new();
+    for (key, bytes, _) in order {
+        if used.saturating_add(incoming_bytes) <= budget {
+            break;
+        }
+        used = used.saturating_sub(*bytes);
+        evict.push(key.clone());
+    }
+    evict
+}
+
+struct LruEntry<V> {
+    value: V,
+    bytes: usize,
+    last_use: u64,
+}
+
+/// Byte-budgeted LRU map. Maps contain no CUDA state so the recency/budget behavior is unit-testable directly.
+struct LruCache<K, V> {
+    entries: HashMap<K, LruEntry<V>>,
+    clock: u64,
+    bytes: usize,
+    budget: usize,
+}
+
+impl<K: Eq + Hash, V> LruCache<K, V> {
+    fn new(budget: usize) -> Self {
+        Self { entries: HashMap::new(), clock: 0, bytes: 0, budget }
+    }
+
+    fn len(&self) -> usize { self.entries.len() }
+
+    #[cfg(test)]
+    fn bytes(&self) -> usize { self.bytes }
+
+    fn budget_bytes(&self) -> usize { self.budget }
+
+    fn set_budget_bytes(&mut self, budget: usize) { self.budget = budget; }
+
+    fn next_use(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Look up `key` and refresh its recency on a hit.
+    fn get(&mut self, key: &K) -> Option<&V> {
+        let tick = self.next_use();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_use = tick;
+        Some(&entry.value)
+    }
+
+    /// Remove least-recently-used entries until `incoming_bytes` fits the current budget, returning their values.
+    /// If the incoming entry alone exceeds the budget, all existing entries are evicted and the upload proceeds.
+    fn evict_for(&mut self, incoming_bytes: usize) -> Vec<V>
+    where
+        K: Clone,
+    {
+        let snapshot: Vec<(K, usize, u64)> = self.entries.iter()
+            .map(|(k, e)| (k.clone(), e.bytes, e.last_use))
+            .collect();
+        let victims = plan_evictions(&snapshot, incoming_bytes, self.budget);
+        let mut removed = Vec::with_capacity(victims.len());
+        for key in victims {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                removed.push(entry.value);
+            }
+        }
+        removed
+    }
+
+    fn insert(&mut self, key: K, value: V, bytes: usize) {
+        let tick = self.next_use();
+        if let Some(old) = self.entries.insert(key, LruEntry { value, bytes, last_use: tick }) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+struct LinearSizes {
+    trellis: usize,
+    suh: usize,
+    svh: usize,
+    bias: usize,
+    total: usize,
+}
+
+fn linear_sizes(linear: &Exl3Linear, plan: &KernelPlan) -> Result<LinearSizes> {
+    let overflow = || anyhow::anyhow!("{}: EXL3 device upload size overflow", linear.key);
+    let words = plan.needed_words();
+    let trellis = words.checked_mul(2).ok_or_else(overflow)?;
+    let suh = linear.suh.len().checked_mul(4).ok_or_else(overflow)?;
+    let svh = linear.svh.len().checked_mul(4).ok_or_else(overflow)?;
+    let bias = match &linear.bias {
+        Some(b) => b.len().checked_mul(4).ok_or_else(overflow)?,
+        None => 0,
+    };
+    let meta = plan.meta_bytes().len();
+    let total = trellis.checked_add(suh).and_then(|v| v.checked_add(svh))
+        .and_then(|v| v.checked_add(bias)).and_then(|v| v.checked_add(meta))
+        .ok_or_else(overflow)?;
+    Ok(LinearSizes { trellis, suh, svh, bias, total })
+}
+
+/// CUDA EXL3 backend bound to one [`Gpu`]. Device weight buffers are cached per module/expert in a byte-budgeted LRU
+/// and accounted exactly; activation workspace is allocated per call (`m * (k + n) * 4` bytes) and freed on return.
 pub struct Exl3CudaBackend<'a> {
-    gpu: &'a Gpu,
+    gpu: GpuRef<'a>,
     fns: Functions,
-    cache: Mutex<HashMap<CacheKey, Arc<DeviceLinear>>>,
+    cache: Mutex<LruCache<CacheKey, Arc<DeviceLinear>>>,
     device_bytes: Arc<AtomicUsize>,
 }
 
 impl<'a> Exl3CudaBackend<'a> {
     /// Compile/load the dedicated EXL3 kernel module for `gpu`'s architecture and build a backend borrowing it.
     pub fn new(gpu: &'a Gpu) -> Result<Self> {
+        Self::build(GpuRef::Borrowed(gpu), default_cache_budget_bytes())
+    }
+
+    /// Borrowing constructor with an explicit device-weight cache budget in bytes.
+    pub fn new_with_budget(gpu: &'a Gpu, budget_bytes: usize) -> Result<Self> {
+        Self::build(GpuRef::Borrowed(gpu), budget_bytes)
+    }
+
+    fn build(gpu: GpuRef<'a>, budget_bytes: usize) -> Result<Self> {
         let (maj, min) = gpu.ctx.compute_capability().context("CUDA compute capability for EXL3")?;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
         let src = source();
@@ -136,7 +298,7 @@ impl<'a> Exl3CudaBackend<'a> {
         Ok(Self {
             gpu,
             fns,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(LruCache::new(budget_bytes)),
             device_bytes: Arc::new(AtomicUsize::new(0)),
         })
     }
@@ -147,21 +309,33 @@ impl<'a> Exl3CudaBackend<'a> {
     /// Number of cached uploaded module/expert entries.
     pub fn cached_modules(&self) -> usize { self.cache.lock().map_or(0, |c| c.len()) }
 
+    /// Set the byte budget for cached uploaded module/expert entries. Eviction is applied on the next upload.
+    pub fn set_cache_budget_bytes(&self, bytes: usize) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.set_budget_bytes(bytes);
+        }
+    }
+
+    /// Current byte budget for the uploaded `DeviceLinear` cache.
+    pub fn cache_budget_bytes(&self) -> usize {
+        self.cache.lock().map_or(DEFAULT_CACHE_BUDGET_BYTES, |c| c.budget_bytes())
+    }
+
     /// Activation workspace bytes one `forward` call needs for `m` rows of a `k -> n` linear.
     pub fn workspace_bytes(&self, m: usize, k: usize, n: usize) -> usize {
         m.saturating_mul(k.saturating_add(n)).saturating_mul(4)
     }
 
-    fn upload(&self, linear: &Exl3Linear, plan: &KernelPlan) -> Result<Arc<DeviceLinear>> {
+    fn upload(&self, linear: &Exl3Linear, plan: &KernelPlan, sizes: &LinearSizes) -> Result<Arc<DeviceLinear>> {
         let words = plan.needed_words();
-        let trellis_bytes = words.checked_mul(2).ok_or_else(|| anyhow::anyhow!("{}: EXL3 trellis size overflow", linear.key))?;
-        let suh_bytes = linear.suh.len() * 4;
-        let svh_bytes = linear.svh.len() * 4;
-        let bias_bytes = linear.bias.as_ref().map_or(0, |b| b.len() * 4);
+        let trellis_bytes = sizes.trellis;
+        let suh_bytes = sizes.suh;
+        let svh_bytes = sizes.svh;
+        let bias_bytes = sizes.bias;
         let meta_bytes = plan.meta_bytes();
-        let total = trellis_bytes + suh_bytes + svh_bytes + bias_bytes + meta_bytes.len();
+        let total = sizes.total;
 
-        let gpu = self.gpu;
+        let gpu: &Gpu = &self.gpu;
         let alloc_upload = |bytes: usize, fill: &mut dyn FnMut(&mut [u8])| -> Result<crate::backend::Buf> {
             let buf = Backend::alloc(gpu, bytes.max(1))?;
             let mut v = vec![0u8; bytes];
@@ -212,12 +386,15 @@ impl<'a> Exl3CudaBackend<'a> {
             svh_len: linear.svh.len(),
             bias_len: linear.bias.as_ref().map_or(0, |b| b.len()),
         };
+        let sizes = linear_sizes(linear, plan)?;
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
         if let Some(d) = cache.get(&key) { return Ok(d.clone()); }
-        // Bound the cache; resident weight buffers are still held by the caller/model through other paths.
-        if cache.len() >= 64 { cache.clear(); }
-        let dev = self.upload(linear, plan)?;
-        cache.insert(key, dev.clone());
+        // Evict least-recently-used entries before uploading; if this one module exceeds the budget, evict all others
+        // and still allow the upload. Evicted `Arc`s only decrement the atomic tracker on drop when unheld.
+        let evicted = cache.evict_for(sizes.total);
+        drop(evicted);
+        let dev = self.upload(linear, plan, &sizes)?;
+        cache.insert(key, dev.clone(), sizes.total);
         Ok(dev)
     }
 
@@ -283,6 +460,18 @@ impl<'a> Exl3CudaBackend<'a> {
     }
 }
 
+impl Exl3CudaBackend<'static> {
+    /// Owning constructor: the backend keeps `gpu` alive and can be stored as `Box<dyn Exl3Backend + 'static>`.
+    pub fn new_owned(gpu: Arc<Gpu>) -> Result<Self> {
+        Exl3CudaBackend::build(GpuRef::Owned(gpu), default_cache_budget_bytes())
+    }
+
+    /// Owning constructor with an explicit device-weight cache budget in bytes.
+    pub fn new_owned_with_budget(gpu: Arc<Gpu>, budget_bytes: usize) -> Result<Self> {
+        Exl3CudaBackend::build(GpuRef::Owned(gpu), budget_bytes)
+    }
+}
+
 impl Exl3Backend for Exl3CudaBackend<'_> {
     fn name(&self) -> &'static str { "cuda" }
 
@@ -313,10 +502,10 @@ impl Exl3Backend for Exl3CudaBackend<'_> {
             .ok_or_else(|| anyhow::anyhow!("{}: activation size overflow", linear.key))?;
         let out_bytes = m.checked_mul(plan.n).and_then(|v| v.checked_mul(4))
             .ok_or_else(|| anyhow::anyhow!("{}: output size overflow", linear.key))?;
-        let act = Backend::alloc(self.gpu, act_bytes)?;
-        let out = Backend::alloc(self.gpu, out_bytes)?;
+        let act = Backend::alloc(&*self.gpu, act_bytes)?;
+        let out = Backend::alloc(&*self.gpu, out_bytes)?;
         let xb = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4) };
-        Backend::htod(self.gpu, xb, &act, 0)?;
+        Backend::htod(&*self.gpu, xb, &act, 0)?;
         self.launch_hadamard_in(&act, &dev.suh, m, plan.k)?;
         if plan.uses_gemv(m) {
             self.launch_gemv(&dev, &plan, &act, &out)?;
@@ -326,7 +515,7 @@ impl Exl3Backend for Exl3CudaBackend<'_> {
         self.launch_hadamard_out(&dev, &out, m, plan.n)?;
         let mut y = vec![0.0f32; m * plan.n];
         let yb = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), y.len() * 4) };
-        Backend::dtoh(self.gpu, &out, 0, yb)?;
+        Backend::dtoh(&*self.gpu, &out, 0, yb)?;
         Ok(y)
     }
 }
@@ -375,5 +564,69 @@ mod tests {
         assert_eq!(Codebook::Mcg.id(), 1);
         assert_eq!(Codebook::Mul1.id(), 2);
         assert_eq!(KRate::new(3, true).unwrap().x2(), 7);
+    }
+
+    #[test]
+    fn lru_eviction_orders_by_recency_and_allows_oversized_entry() {
+        let entries = vec![("a", 100usize, 1u64), ("b", 200, 2), ("c", 300, 3)];
+        // Fits exactly: no eviction.
+        assert!(plan_evictions(&entries, 0, 600).is_empty());
+        assert!(plan_evictions(&entries, 100, 700).is_empty());
+        // Incoming 250: need to shed 250; oldest (a=100) then (b=200), leaving c=300.
+        assert_eq!(plan_evictions(&entries, 250, 600), vec!["a", "b"]);
+        // A single module larger than the budget evicts everything else but still uploads.
+        assert_eq!(plan_evictions(&entries, 1000, 256), vec!["a", "b", "c"]);
+        // Saturating arithmetic on huge values does not panic or wrap into fitting.
+        let huge = vec![("x", usize::MAX, 1u64)];
+        assert_eq!(plan_evictions(&huge, 1, 100), vec!["x"]);
+    }
+
+    #[test]
+    fn lru_cache_hit_refreshes_recency() {
+        let mut cache = LruCache::new(300);
+        cache.insert("a", 1, 100);
+        cache.insert("b", 2, 100);
+        cache.insert("c", 3, 100);
+        assert_eq!(cache.bytes(), 300);
+        // Hit on "a" moves it to most-recently-used; "b" becomes the LRU victim.
+        assert_eq!(cache.get(&"a"), Some(&1));
+        let evicted = cache.evict_for(100);
+        assert_eq!(evicted, vec![2]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+        assert!(cache.get(&"b").is_none());
+        assert_eq!(cache.get(&"a"), Some(&1));
+        assert_eq!(cache.get(&"c"), Some(&3));
+    }
+
+    #[test]
+    fn lru_cache_budget_update_applies_on_next_upload() {
+        let mut cache = LruCache::new(1000);
+        cache.insert("a", 1, 100);
+        cache.insert("b", 2, 100);
+        cache.insert("c", 3, 100);
+        assert_eq!(cache.budget_bytes(), 1000);
+        cache.set_budget_bytes(200);
+        assert_eq!(cache.budget_bytes(), 200);
+        // Budget shrank from 1000 to 200: evict LRU ("a") so resident 200 + incoming 0 fits.
+        assert_eq!(cache.evict_for(0), vec![1]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 200);
+        assert!(cache.get(&"a").is_none());
+        // Raising the budget keeps entries resident.
+        cache.set_budget_bytes(500);
+        assert!(cache.evict_for(100).is_empty());
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn default_cache_budget_parses_positive_mib_only() {
+        assert_eq!(cache_budget_from_mb_str(None), DEFAULT_CACHE_BUDGET_BYTES);
+        assert_eq!(cache_budget_from_mb_str(Some("")), DEFAULT_CACHE_BUDGET_BYTES);
+        assert_eq!(cache_budget_from_mb_str(Some("0")), DEFAULT_CACHE_BUDGET_BYTES);
+        assert_eq!(cache_budget_from_mb_str(Some("-4")), DEFAULT_CACHE_BUDGET_BYTES);
+        assert_eq!(cache_budget_from_mb_str(Some("nope")), DEFAULT_CACHE_BUDGET_BYTES);
+        assert_eq!(cache_budget_from_mb_str(Some("64")), 64 << 20);
+        assert_eq!(cache_budget_from_mb_str(Some(" 7 ")), 7 << 20);
     }
 }
