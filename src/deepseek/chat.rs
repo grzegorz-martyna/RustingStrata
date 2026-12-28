@@ -175,7 +175,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let eos = tok.eos_ids();
     let ctx = ctx_limit(g);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let text = Template::Ds.render(&q.messages, &q.tools, q.think.unwrap_or(false), q.preserve_thinking.unwrap_or(true), true);
         let images: Vec<_> = q.messages.iter().flat_map(|msg| msg.images.iter().map(String::as_str)).collect();
@@ -184,8 +184,11 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
         anyhow::ensure!(ids.len() <= ctx, "{}", crate::serve::too_long(ids.len(), ctx));
         let t = std::time::Instant::now();
         let keep = if images.is_empty() && m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let mut logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images(&ids[keep..], &features) })?;
+        let head_out = crate::serve::own_head(c, q);
+        let mut logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_images_cancel(&ids[keep..], &features, Some(cancel)) }) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -194,6 +197,7 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
         let (mut out, mut shown, mut done) = (vec![], 0, "length");
         let mut alive = std::time::Instant::now();
         for i in 0..n {
+            if cancel.check(crate::cancel::Boundary::Token).is_err() { break; }
             let next = crate::grammar::greedy(&mut lim, &mut logits);
             if eos.contains(&next) { done = "stop"; break; }
             out.push(next);
@@ -206,6 +210,11 @@ pub fn serve_images<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, mmproj: 
                 if hold.stopped { break; }
             }
             if i + 1 < n { logits = m.step(next); }
+        }
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
         }
         let s = tok.decode(&out).unwrap_or_default();
         if s.len() > shown && s.is_char_boundary(shown) { hold.push(&s[shown..]); }

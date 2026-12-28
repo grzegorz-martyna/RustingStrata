@@ -242,13 +242,14 @@ fn think_or_grammar(smp: &mut Sampler, tok: &Tokenizer, think_open: bool) {
 /// Samples up to `n` tokens after `logits`, stepping each through the model, with what `steer` forces; `piece` gets
 /// each new piece of text with its part (see `Parts`) and returns false to stop. Returns the tokens and whether the
 /// model ended the reply itself (EOS).
-fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
+fn decode(m: &mut NemoModel, tok: &Tokenizer, smp: &mut Sampler, steer: &mut Steer, mut logits: Vec<f32>, n: usize, cancel: Option<&crate::cancel::CancellationToken>, mut piece: impl FnMut(Part, &str) -> bool) -> (Vec<u32>, bool) {
     let eos = tok.eos_ids();
     let base = smp.temp;
     let (mut parts, mut out) = (Parts::new(tok), vec![]);
     if steer.think_open { (parts.part, parts.first) = (Part::Think, false); }
     think_or_grammar(smp, tok, steer.think_open);
     for i in 0..n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         if smp.think_temp.is_some() || smp.answer_temp.is_some() { smp.temp = smp.phase_temp(parts.part == Part::Think, base); }
         let next = match steer.next(i, parts.part, &mut logits) {
             Some(t) => { smp.note(t as usize); t }
@@ -281,7 +282,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, mut smp: Sampler) -> Result<()
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let logits = m.prefill(&ids);
     // A raw prompt: the text of every part is printed, the marker tokens ([THINK] first, [/THINK], [TOOL_CALLS]) are not.
-    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), |_, s| show(s));
+    let (out, _) = decode(&mut m, &tok, &mut smp, &mut Steer::default(), logits, n.min(max_ctx - ids.len()), None, |_, s| show(s));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("\noutput tokens: {out:?}"); }
     println!();
     Ok(())
@@ -320,7 +321,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, effort: &str, smp: Sampl
         let left = max_ctx - m.toks.len();
         // A fresh sampler a turn (the penalties count this reply only), the random state going on from the last one.
         let (mut turn, mut last) = (Sampler { rng, ..smp.clone() }, Part::Text);
-        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), |p, s| {
+        decode(&mut m, &tok, &mut turn, &mut Steer::new(&tok, budget), logits, n.min(left), None, |p, s| {
             if p != last {
                 let on = crate::term::out();
                 print!("{}", match (last, p) {
@@ -376,7 +377,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
     let max_ctx = m.cfg.n_ctx;
     // numbers the call ids of a request, so they differ across the turns of a conversation
     let mut seq = 0u64;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let mut smp = request_sampler(&smp, q, tok, name, seed)?;
         let mut steer = Steer::for_request(tok, q, budget)?;
         let text = render(&q.messages, &q.tools, effort(q.think.or(Some(think_default)), q.reasoning_effort.as_deref()))?;
@@ -386,8 +387,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill(&ids[keep..]));
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive(c, q.stream, || m.prefill_cancel(&ids[keep..], Some(cancel))) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -395,7 +399,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
         let mut alive = std::time::Instant::now();
         let tools = q.tool_calls && !q.tools.is_empty();
         let (mut reasoning, mut bodies) = (String::new(), Vec::<String>::new());
-        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, |p, s| match p {
+        let (out, stopped) = decode(&mut m, tok, &mut smp, &mut steer, logits, n, Some(cancel), |p, s| match p {
             Part::Think => {
                 reasoning += s;
                 !q.stream || write!(c, "data: {}\n\n", chunk(json!({"reasoning_content": s}), None)).is_ok()
@@ -410,6 +414,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, smp: Sampler, s
                 (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
             }
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let calls = if tools { parse_calls(&bodies, &q.tools, q.parallel_tool_calls) } else { None };
         // calls that do not parse (or were not asked for) stay in the answer as the model wrote them
         let mut tail = String::new();

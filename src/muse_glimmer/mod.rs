@@ -521,6 +521,7 @@ fn decode_tokens(
     lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
     n: usize,
+    cancel: Option<&crate::cancel::CancellationToken>,
     drafts: &mut (usize, usize),
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
@@ -538,7 +539,8 @@ fn decode_tokens(
         }
         true
     };
-    while out.len() < n {
+    'decode: while out.len() < n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         let next = crate::grammar::greedy(lim, &mut logits);
         if eos.contains(&next) { return (out, true); }
         out.push(next);
@@ -558,6 +560,7 @@ fn decode_tokens(
                 drafts.1 += accepted.len();
                 logits = next_logits;
                 for t in accepted {
+                    if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break 'decode; }
                     out.push(t);
                     if !emit(&out, &mut shown) { return (out, false); }
                     if out.len() >= n { return (out, false); }
@@ -602,7 +605,7 @@ pub fn generate(
     });
     let mut drafts = (0, 0);
     let mut no_lim = None;
-    decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, show);
+    decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), None, &mut drafts, show);
     println!();
     Ok(())
 }
@@ -659,7 +662,7 @@ pub fn chat(
         });
         let mut drafts = (0, 0);
         let mut no_lim = None;
-        let (out, _) = decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), &mut drafts, |_| true);
+        let (out, _) = decode_tokens(&mut m, df.as_mut(), &tok, &mut no_lim, logits, n.min(max_ctx - seq.len()), None, &mut drafts, |_| true);
         let raw = tok.decode(&out).unwrap_or_default();
         let parsed = parse_reply(&raw, false);
         let shown = if parsed.content.is_empty() { parsed.reasoning.trim() } else { parsed.content.trim() };
@@ -689,7 +692,7 @@ pub fn serve<'a>(
     if let Some(p) = &projector { crate::vision::validate_projection(p.cfg(), m.cfg.n_embd)?; }
     let max_ctx = m.cfg.n_ctx;
     let mut state_has_images = false;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let (mut grids, mut embs) = (vec![], vec![]);
         for msg in &q.messages {
             for src in &msg.images {
@@ -718,16 +721,25 @@ pub fn serve<'a>(
         };
         state_has_images = has_images;
         let keep_seq = if has_images { 0 } else { keep };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive(c, q.stream, || m.prefill_seq_with(&seq[keep_seq..], |m| {
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive(c, q.stream, || m.prefill_seq_with_cancel(&seq[keep_seq..], Some(cancel), |m| {
             if let Some(d) = df.as_mut() { let feats = m.take_pending_feats(); d.commit_ctx(&feats); }
-        }));
+        })) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let mut drafts = (0, 0);
         let mut alive = std::time::Instant::now();
-        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, &mut drafts,
+        let (out, stopped) = decode_tokens(&mut m, df.as_mut(), tok, &mut lim, logits, n, Some(cancel), &mut drafts,
             |_| !q.stream || crate::serve::held(c, &mut alive));
+        let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: "cancelled", drafts: draft_info };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let raw = tok.decode(&out).unwrap_or_default();
         let tools_allowed = q.tool_calls && !q.tools.is_empty();
         let mut parsed = parse_reply(&raw, tools_allowed);
@@ -744,7 +756,6 @@ pub fn serve<'a>(
             c
         }).collect();
         let done = if !calls.is_empty() { "tool_calls" } else if stop_hit { "stop" } else { "length" };
-        let draft_info = (drafts.0 > 0).then(|| ("DFlash", drafts.0, drafts.1));
         let d = crate::serve::Done { prompt: ids.len(), cached: keep_seq, completion: out.len(), prefill_s, finish: done, drafts: draft_info };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep_seq}});

@@ -1397,7 +1397,12 @@ impl<'a> Inkling2Model<'a> {
 
     /// Run a sequence of prompt tokens and/or raw vision embeddings (`Some(emb)` skips `tok_norm`, per `inkling2.cpp`).
     pub fn prefill_embds(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
-        if seq.is_empty() { return vec![]; }
+        self.prefill_embds_cancel(seq, None).expect("prefill without cancellation")
+    }
+
+    /// Run a sequence of prompt tokens and/or raw vision embeddings, checking `cancel` at each prefill-chunk boundary.
+    pub fn prefill_embds_cancel(&mut self, seq: &[(u32, Option<&[f32]>)], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
+        if seq.is_empty() { return Ok(vec![]); }
         assert!(self.toks.len() + seq.len() <= self.max_ctx, "context is limited to {} tokens", self.max_ctx);
         let dump_or_trace = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let env_chunk: Option<usize> = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok());
@@ -1417,6 +1422,11 @@ impl<'a> Inkling2Model<'a> {
                         let mut done = 0usize;
                         let mut failed = None;
                         for (i, c) in seq.chunks(chunk).enumerate() {
+                            if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                                self.device = Some(d);
+                                if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                                return Err(e);
+                            }
                             let want = (i + 1) * chunk >= seq.len();
                             let pos0 = self.toks.len();
                             match d.prefill_chunk_seq(self, c, want, cap_ds) {
@@ -1431,6 +1441,11 @@ impl<'a> Inkling2Model<'a> {
                                 }
                                 Err(e) => { failed = Some(e); break; }
                             }
+                            if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                                self.device = Some(d);
+                                if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                                return Err(e);
+                            }
                         }
                         if let Some(e) = failed {
                             crate::say!("inkling2: GPU prefill failed ({e:#}); falling back to host chunk path");
@@ -1438,16 +1453,24 @@ impl<'a> Inkling2Model<'a> {
                             d.to_host(&self.cfg, &self.layers, &mut self.slots, pos, self.max_ctx);
                             self.no_device = true;
                             for (i, c) in seq[done..].chunks(512).enumerate() {
+                                if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                                    if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                                    return Err(e);
+                                }
                                 let want = done + (i + 1) * 512 >= seq.len();
                                 logits = self.run_seq(c, want);
                                 crate::term::prefilled(c.len());
+                                if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                                    if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                                    return Err(e);
+                                }
                             }
                             if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
-                            return logits;
+                            return Ok(logits);
                         }
                         self.device = Some(d);
                         if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
-                        return logits;
+                        return Ok(logits);
                     }
                     Err(e) => {
                         crate::say!("inkling2: no room in VRAM for prefill ({e:#}); falling back to host chunk path");
@@ -1461,9 +1484,20 @@ impl<'a> Inkling2Model<'a> {
         let mut chunk = env_chunk.unwrap_or(512);
         if dump_or_trace { chunk = 1; }
         let mut logits = vec![];
-        for (i, c) in seq.chunks(chunk.max(1)).enumerate() { logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len()); crate::term::prefilled(c.len()); }
+        for (i, c) in seq.chunks(chunk.max(1)).enumerate() {
+            if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                return Err(e);
+            }
+            logits = self.run_seq(c, (i + 1) * chunk.max(1) >= seq.len());
+            crate::term::prefilled(c.len());
+            if let Some(t) = cancel && let Err(e) = t.check(crate::cancel::Boundary::Chunk) {
+                if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
+                return Err(e);
+            }
+        }
         if let Some(ng) = &mut self.ngram { ng.begin(&self.toks); }
-        logits
+        Ok(logits)
     }
 
     /// Host fallback for `verify_forward`: saves `slots` before running `cand`, computes all `nt` logits,

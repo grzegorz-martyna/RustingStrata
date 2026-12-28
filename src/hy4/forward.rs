@@ -789,14 +789,29 @@ impl<'a> Hy4Model<'a> {
     /// `STRATA_DS_CHUNK` tokens (default 1024; 1 or a tensor dump: token by token). A chunk reads each routed expert
     /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// [`prefill`](Self::prefill) with a cancellation check at every chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
+        let Some((&last, head)) = toks.split_last() else { return Ok(vec![]) };
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024);
         if chunk > 1 && !self.trace && std::env::var_os("STRATA_DS_DUMP").is_none() {
-            for c in head.chunks(chunk) { self.prefill_chunk(c); crate::term::prefilled(c.len()); }
+            for c in head.chunks(chunk) {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+                self.prefill_chunk(c);
+                crate::term::prefilled(c.len());
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+            }
         } else {
-            for &t in head { self.step_opt(t, false); }
+            for &t in head {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+                self.step_opt(t, false);
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+            }
         }
-        self.step_opt(last, true)
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+        Ok(self.step_opt(last, true))
     }
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {

@@ -344,9 +344,10 @@ fn parse_calls(text: &str, tools: &[Json]) -> Option<(String, Vec<(String, Strin
 }
 
 /// Greedy decode up to `n` tokens from `logits`; `emit` gets each new text piece. Returns (ids, finish reason).
-fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, eos: &[u32], lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, n: usize, emit: &mut dyn FnMut(&str) -> bool) -> (Vec<u32>, &'static str) {
+fn decode_greedy(m: &mut forward::GlmModel, tok: &crate::tokenizer::Tokenizer, eos: &[u32], lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, n: usize, cancel: Option<&crate::cancel::CancellationToken>, emit: &mut dyn FnMut(&str) -> bool) -> (Vec<u32>, &'static str) {
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
     for i in 0..n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         let next = crate::grammar::greedy(lim, &mut logits);
         if eos.contains(&next) { done = "stop"; break; }
         out.push(next);
@@ -406,7 +407,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize) -> anyhow::Result<()> {
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         let logits = m.prefill(&ids[keep..]);
         let room = n.min(ctx_limit(&m) - ids.len());
-        let (out, _) = decode_greedy(&mut m, &tok, &stop, &mut None, logits, room, &mut |t| { print!("{t}"); let _ = std::io::stdout().flush(); true });
+        let (out, _) = decode_greedy(&mut m, &tok, &stop, &mut None, logits, room, None, &mut |t| { print!("{t}"); let _ = std::io::stdout().flush(); true });
         println!();
         msgs.push(("assistant".into(), tok.decode(&out)?));
     }
@@ -424,15 +425,18 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let stop = stop_ids(g, tok);
     let ctx = ctx_limit(&m);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
         let ids = tok.encode(&chat_prompt_tools(&q.messages, &q.tools)).ok().filter(|i| !i.is_empty()).context("cannot encode prompt")?;
         anyhow::ensure!(ids.len() < ctx, "{}", crate::serve::too_long(ids.len(), ctx - 1));
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_cancel(&ids[keep..], Some(cancel)) }) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -440,10 +444,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let tools = q.tool_calls && !q.tools.is_empty();
         let mut hold = crate::chat::Hold::new(tools, q.stop.clone());
         let mut alive = std::time::Instant::now();
-        let (out, done) = decode_greedy(&mut m, &tok, &stop, &mut lim, logits, n, &mut |t| {
+        let (out, done) = decode_greedy(&mut m, &tok, &stop, &mut lim, logits, n, Some(cancel), &mut |t| {
             let t = hold.push(t);
             (!stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let calls = if tools { parse_calls(&hold.text, &q.tools) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if hold.stopped { "stop" } else { done };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {

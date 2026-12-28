@@ -7388,7 +7388,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 say!("request {i}: {method} {p} key={key_name} model={name} messages={} stream={} tools={}", req.messages.len(), req.stream, req.tools.len());
                 s.stats.lock().unwrap().busy += 1;
                 let t = Instant::now();
-                let res = chat(&mut w, &req);
+                let res = chat(&mut w, &req, &cancel_token);
                 let total_ms = t.elapsed().as_secs_f64() * 1e3;
                 let mut st = s.stats.lock().unwrap();
                 st.busy -= 1;
@@ -7406,8 +7406,10 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                         Ok(())
                     }
                     Err(err) => {
-                        say!("request: {err:#}");
-                        send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}))
+                        if let Some(c) = serve::is_cancelled(&err) { say!("request {i}: {}", c.disclosure); }
+                        else { say!("request: {err:#}"); }
+                        let (status, body) = serve::own_error_response(&err);
+                        send(&mut w, status, body)
                     }
                 };
             }

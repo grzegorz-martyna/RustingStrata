@@ -546,11 +546,22 @@ impl<'a> KolibriModel<'a> {
     /// `STRATA_DS_CHUNK` tokens (default 1024, or 1 with a tensor dump, which covers only the tokens that run alone). A chunk reads each routed expert
     /// once, so on a machine whose RAM does not hold the experts a larger chunk means less disk traffic per token.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// [`prefill`](Self::prefill) with a cancellation check at every chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
+        let Some((&last, head)) = toks.split_last() else { return Ok(vec![]) };
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 1024 });
-        for c in head.chunks(chunk.max(1)) { self.forward(c, false); crate::term::prefilled(c.len()); }
-        self.step(last)
+        for c in head.chunks(chunk.max(1)) {
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+            self.forward(c, false);
+            crate::term::prefilled(c.len());
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+        }
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+        Ok(self.step(last))
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`.

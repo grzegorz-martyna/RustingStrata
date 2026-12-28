@@ -502,21 +502,28 @@ impl<'a> Gemma4Model<'a> {
     /// Feed a prompt and return the logits of its last token. An entry with an embedding (a vision projector
     /// row) uses it as its input, unscaled as llama.cpp does for embedding batches. The tokens before the last go
     /// in chunks of `STRATA_G4_CHUNK` (default 256; 1: one token at a time, which the traces use).
-    pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
-        let Some((&(id, emb), head)) = seq.split_last() else { return vec![] };
+    pub fn prefill_seq_cancel(&mut self, seq: &[(u32, Option<&[f32]>)], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
+        let Some((&(id, emb), head)) = seq.split_last() else { return Ok(vec![]) };
         let chunk: usize = std::env::var("STRATA_G4_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         let chunk = if self.trace || std::env::var_os("STRATA_G4_DUMP").is_some() { 1 } else { chunk.max(1) };
         for c in head.chunks(chunk) {
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             if c.len() == 1 {
                 match c[0] { (id, Some(e)) => self.step_embed_opt(id, e, false), (id, None) => self.step_opt(id, false) };
-                continue;
+            } else {
+                let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
+                let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
+                self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
+                crate::term::prefilled(c.len());
             }
-            let x: Vec<f32> = c.iter().flat_map(|&(id, e)| match e { Some(e) => e.to_vec(), None => self.embed(id) }).collect();
-            let ple_ids: Vec<u32> = c.iter().map(|&(id, e)| if e.is_some() { 0 } else { id }).collect();
-            self.prefill_chunk(&c.iter().map(|c| c.0).collect::<Vec<_>>(), x, &ple_ids);
-            crate::term::prefilled(c.len());
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
         }
-        match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) }
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+        Ok(match emb { Some(e) => self.step_embed_opt(id, e, true), None => self.step_opt(id, true) })
+    }
+
+    pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {
+        self.prefill_seq_cancel(seq, None).expect("prefill without cancellation")
     }
 
     pub fn step(&mut self, tok: u32) -> Vec<f32> {

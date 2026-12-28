@@ -774,20 +774,30 @@ impl<'a> DsModel<'a> {
     /// tokens (default 512, or 1 with a trace or tensor dump). STRATA_DS_PREFILL_GROUP=N visits N
     /// chunks per layer on CPU or with all misses assigned to the GPU. The default is one chunk.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        self.prefill_rows(toks, &[])
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// [`prefill`](Self::prefill) with a cancellation check at every chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
+        self.prefill_rows(toks, &[], cancel)
     }
 
     /// Feed one projection row per IMAGE position, in prompt order, including delimiters and newlines.
     pub fn prefill_images(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Result<Vec<f32>> {
+        self.prefill_images_cancel(toks, images, None)
+    }
+
+    /// [`prefill_images`](Self::prefill_images) with a cancellation check at every chunk boundary.
+    pub fn prefill_images_cancel(&mut self, toks: &[u32], images: &[Vec<f32>], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
         anyhow::ensure!(toks.iter().filter(|&&id| id == IMAGE).count() == images.len(), "image token count mismatch");
         anyhow::ensure!(images.is_empty() || self.supports_images(), "missing DeepSeek vision routing bias");
         anyhow::ensure!(images.iter().all(|row| row.len() == self.cfg.n_embd), "wrong DeepSeek image embedding width");
-        Ok(self.prefill_rows(toks, images))
+        self.prefill_rows(toks, images, cancel)
     }
 
-    fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>]) -> Vec<f32> {
+    fn prefill_rows(&mut self, toks: &[u32], images: &[Vec<f32>], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
         let mut features = images.iter().map(Vec::as_slice);
-        let Some((&last, head)) = toks.split_last() else { return vec![] };
+        let Some((&last, head)) = toks.split_last() else { return Ok(vec![]) };
         let dump = self.trace || std::env::var_os("STRATA_DS_DUMP").is_some();
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if dump { 1 } else { 512 });
         let chunk = chunk.max(1);
@@ -814,7 +824,12 @@ impl<'a> DsModel<'a> {
         let count = if snapshot.is_some() { body.len().div_ceil(chunk) * self.cfg.n_layer } else { 0 };
         let mut order = vec![Vec::new(); count];
         let mut offset = 0;
+        let mut cancelled = None;
         for batch in body.chunks(chunk.saturating_mul(group)) {
+            if let Some(c) = cancel && let Err(e) = c.check(crate::cancel::Boundary::Chunk) {
+                cancelled = Some(e);
+                break;
+            }
             if batch.len() == 1 { self.host.finish(); }
             self.forward(batch, chunk, false, &mut features, &mut order[offset..]);
             if snapshot.is_some() { offset += batch.len().div_ceil(chunk) * self.cfg.n_layer; }
@@ -826,14 +841,18 @@ impl<'a> DsModel<'a> {
             let stacks: Vec<_> = self.layers.iter().map(|l| [l.gexps, l.uexps, l.dexps]).collect();
             super::mat::dev::restore_order(saved, &stacks, self.cfg.n_expert, &order);
         }
+        if let Some(e) = cancelled { return Err(e); }
+        if let Some(c) = cancel { c.check(crate::cancel::Boundary::Chunk)?; }
         if !tail.is_empty() {
             self.forward(tail, 1, false, &mut features, &mut []);
             crate::term::prefilled(1);
+            if let Some(c) = cancel { c.check(crate::cancel::Boundary::Chunk)?; }
         }
+        if let Some(c) = cancel { c.check(crate::cancel::Boundary::Chunk)?; }
         let logits = self.forward(&[last], 1, true, &mut features, &mut []);
         debug_assert!(features.next().is_none());
         crate::term::prefilled(1);
-        logits
+        Ok(logits)
     }
 
     /// Layer-major pass over consecutive tokens; the logits of the last one when `want`. One token is a decode step.

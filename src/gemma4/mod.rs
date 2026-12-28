@@ -135,7 +135,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     let tok = crate::tokenizer::Tokenizer::from_gguf(g)?;
     let seq = prompt_seq(&tok, prompt, None)?;
     let mut m = forward::Gemma4Model::new(g)?;
-    let logits = feed(&mut m, &seq)?;
+    let logits = feed(&mut m, &seq, None)?;
     decode(&tok, &mut m, logits, n)
 }
 
@@ -154,7 +154,7 @@ pub fn generate_image(
     let seq = prompt_seq(&tok, prompt, Some((grids, embeddings)))?;
     if std::env::var_os("STRATA_G4_TRACE").is_some() { crate::say!("prompt ids {} tokens", seq.len()); }
     let mut m = forward::Gemma4Model::new(g)?;
-    let logits = feed(&mut m, &seq)?;
+    let logits = feed(&mut m, &seq, None)?;
     decode(&tok, &mut m, logits, n)
 }
 
@@ -238,13 +238,13 @@ pub fn prompt_seq_with<'a>(
 }
 
 /// Feed `seq`, returning the logits for its last token. Embedding rows are passed unscaled.
-fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)]) -> anyhow::Result<Vec<f32>> {
+fn feed(m: &mut forward::Gemma4Model, seq: &[(u32, Option<&[f32]>)], cancel: Option<&crate::cancel::CancellationToken>) -> anyhow::Result<Vec<f32>> {
     if let Some((_, Some(e))) = seq.iter().find(|(_, e)| e.is_some()) {
         anyhow::ensure!(e.len() == m.cfg.n_embd,
             "projector produces {} features but the text model expects {}", e.len(), m.cfg.n_embd);
     }
     let t = std::time::Instant::now();
-    let logits = m.prefill_seq(seq);
+    let logits = m.prefill_seq_cancel(seq, cancel)?;
     if std::env::var_os("STRATA_G4_PROF").is_some() {
         crate::say!("PROF prefill {} tokens in {:.2} s ({:.1} tok/s)", seq.len(), t.elapsed().as_secs_f64(), seq.len() as f64 / t.elapsed().as_secs_f64());
     }
@@ -317,9 +317,9 @@ pub fn chat(
         }
         let mut keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
         if keep >= seq.len() { m.reset(); keep = 0; }
-        let logits = feed(&mut m, &seq[keep..])?;
+        let logits = feed(&mut m, &seq[keep..], None)?;
         let room = n.min(ctx - ids.len());
-        let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, &mut |t| {
+        let (out, _) = decode_greedy(&tok, &mut m, &stop, &mut None, logits, room, None, &mut |t| {
             print!("{t}");
             let _ = std::io::stdout().flush();
             true
@@ -348,7 +348,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
     let video_fps = std::env::var("STRATA_VIDEO_FPS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::vision::video::DEFAULT_FPS);
     let video_tokens = std::env::var("STRATA_VIDEO_MAX_TOKENS").ok().and_then(|v| v.parse().ok()).unwrap_or(ctx / 2);
     let mut visual = Some(vec![]);
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         if let Some(l) = &mut lim { l.eos.extend(&stop); }
         anyhow::ensure!(q.tools.is_empty() && !q.messages.iter().any(|m| m.role == "tool"), "tools are not supported for gemma4");
@@ -382,12 +382,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let t = std::time::Instant::now();
         let keep = if reusable_prefix(&m.toks, visual.as_ref(), &ids, &seq) { m.toks.len() } else { m.reset(); 0 };
         // A failed feed leaves part of the prompt in the cache, so the next request starts over.
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..]) }) {
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); feed(&mut m, &seq[keep..], Some(cancel)) }) {
             Ok(l) => l,
             Err(e) => {
                 m.reset();
                 visual = None;
+                if crate::serve::is_cancelled(&e).is_some() {
+                    return crate::serve::own_stopped(c, e, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None });
+                }
                 // The head of a stream is out, so the error is its last line (a response with a status cannot follow).
                 if !q.stream { return Err(e); }
                 crate::say!("request: {e:#}");
@@ -402,10 +405,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a crate::tokenizer::Tokenizer, name: &'a st
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
         let mut hold = crate::chat::Hold::new(false, q.stop.clone());
         // `decode_greedy` finishes with "stop" when the callback ends the reply.
-        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, &mut |t| {
+        let (out, done) = decode_greedy(&tok, &mut m, &stop, &mut lim, logits, n, Some(cancel), &mut |t| {
             let t = hold.push(t);
             (!stream || t.is_empty() || write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok()) && !hold.stopped
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: done, drafts: None };
         let timings = d.timings(t);
         let usage = json!({"prompt_tokens": ids.len(), "completion_tokens": out.len(), "total_tokens": ids.len() + out.len(), "prompt_tokens_details": {"cached_tokens": keep}});
@@ -438,10 +446,12 @@ fn decode_greedy(
     lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
     n: usize,
+    cancel: Option<&crate::cancel::CancellationToken>,
     emit: &mut dyn FnMut(&str) -> bool,
 ) -> (Vec<u32>, &'static str) {
     let (mut out, mut shown, mut done) = (vec![], 0, "length");
     for i in 0..n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         let next = crate::grammar::greedy(lim, &mut logits);
         if stop.contains(&next) { done = "stop"; break; }
         out.push(next);

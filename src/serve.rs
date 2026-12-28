@@ -572,8 +572,73 @@ pub fn send(c: &mut std::net::TcpStream, status: &str, ty: &str, b: &str) {
 
 /// The chat of a model outside the main engine (Gemma 4, GLM, DeepSeek, Hy4, Inkling 2), which owns the model: it
 /// writes the whole reply to a POST /v1/chat/completions and returns what it did. An error is returned before
-/// anything is written.
-pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest) -> anyhow::Result<Done> + 'a>;
+/// anything is written. `cancel` is the request's token (shutdown signal or client disconnect); handlers check it
+/// at token and prefill-chunk boundaries and, once the response head is out, end the stream with abort metadata
+/// and `Done { finish: "cancelled", .. }` instead of returning another HTTP response.
+pub type Own<'a> = Box<dyn FnMut(&mut std::net::TcpStream, &ChatRequest, &crate::cancel::CancellationToken) -> anyhow::Result<Done> + 'a>;
+
+/// The typed cancellation error at a generation boundary, for an `Own` handler that has not written its response
+/// yet (or that writes its stream-end metadata from it).
+pub fn cancelled(cancel: &crate::cancel::CancellationToken, boundary: crate::cancel::Boundary) -> anyhow::Error {
+    anyhow::Error::new(crate::cancel::Cancelled {
+        boundary,
+        reason: cancel.reason(),
+        disclosure: crate::cancel::disclosure(boundary, cancel),
+    })
+}
+
+/// The typed cancellation error in an error chain.
+pub fn is_cancelled(err: &anyhow::Error) -> Option<&crate::cancel::Cancelled> {
+    crate::cancel::is_cancelled(err)
+}
+
+/// The `abort` object of a cancelled request's response or stream-end metadata.
+pub fn abort_json(c: &crate::cancel::Cancelled) -> Value {
+    serde_json::json!({"boundary": c.boundary.name(), "reason": c.reason, "message": c.disclosure})
+}
+
+/// The status and JSON body for an `Own` handler error returned before any response bytes: a cancellation maps
+/// to 503 (shutdown signal) or 500, type `"cancelled"` with the abort metadata; any other error stays the 400
+/// invalid_request_error the handlers return for bad requests.
+pub fn own_error_response(err: &anyhow::Error) -> (&'static str, Value) {
+    match is_cancelled(err) {
+        Some(c) => {
+            let abort = abort_json(c);
+            let body = serde_json::json!({"error": {"message": format!("{err:#}"), "type": "cancelled", "abort": abort.clone()}, "abort": abort});
+            (if c.reason == Some("signal") { "503 Service Unavailable" } else { "500 Internal Server Error" }, body)
+        }
+        None => ("400 Bad Request", serde_json::json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+    }
+}
+
+/// Writes the SSE response head of an `Own` stream unless it is already out (`q.head_sent`); returns whether
+/// response bytes are out (so a later cancellation ends the stream instead of returning another HTTP response).
+pub fn own_head(c: &mut std::net::TcpStream, q: &ChatRequest) -> bool {
+    if !q.stream { return false; }
+    if !q.head_sent {
+        use std::io::Write;
+        let _ = write!(c, "{}", sse_head(c));
+    }
+    true
+}
+
+/// Ends an `Own` handler after a failed generation step: when the response head is already out, a cancellation
+/// is logged, written as the SSE stream-end error event with abort metadata, and `done` returns as the handler's
+/// `Ok(Done)`; otherwise the error is returned so `main` answers before any response bytes.
+pub fn own_stopped(c: &mut std::net::TcpStream, err: anyhow::Error, head_out: bool, done: Done) -> anyhow::Result<Done> {
+    if head_out && let Some(x) = is_cancelled(&err) {
+        crate::say!("request: {}", x.disclosure);
+        use std::io::Write;
+        let abort = abort_json(x);
+        let ev = serde_json::json!({
+            "error": {"message": x.disclosure, "type": "cancelled", "abort": abort.clone()},
+            "abort": abort,
+        });
+        let _ = write!(c, "data: {ev}\n\n");
+        return Ok(done);
+    }
+    Err(err)
+}
 
 pub fn key_ok(auth: &str, key: &str) -> bool {
     if key.is_empty() { return false; }
@@ -2189,5 +2254,102 @@ mod progress_tests {
         let (r, chunks) = progress_of(|| anyhow::bail!("cache lookup failed"));
         assert!(r.is_err());
         assert!(chunks.is_empty(), "{chunks:?}");
+    }
+}
+
+#[cfg(test)]
+mod own_cancel_tests {
+    use super::*;
+
+    #[test]
+    fn own_cancellation_maps_status_and_abort_metadata() {
+        let cancel = crate::cancel::CancellationToken::new();
+        cancel.cancel("signal");
+        let err = cancelled(&cancel, crate::cancel::Boundary::Token);
+        let c = is_cancelled(&err).expect("typed cancelled error");
+        assert_eq!(c.boundary, crate::cancel::Boundary::Token);
+        assert_eq!(c.reason, Some("signal"));
+        let (status, body) = own_error_response(&err);
+        assert_eq!(status, "503 Service Unavailable");
+        assert_eq!(body["error"]["type"], "cancelled");
+        assert_eq!(body["error"]["abort"]["boundary"], "token");
+        assert_eq!(body["abort"]["reason"], "signal");
+        assert_eq!(body["abort"]["message"], c.disclosure);
+
+        let disconnect = crate::cancel::CancellationToken::new();
+        disconnect.cancel("client disconnect");
+        let err = cancelled(&disconnect, crate::cancel::Boundary::Chunk);
+        let (status, body) = own_error_response(&err);
+        assert_eq!(status, "500 Internal Server Error");
+        assert_eq!(body["error"]["type"], "cancelled");
+        assert_eq!(body["abort"]["boundary"], "chunk");
+        assert_eq!(body["abort"]["reason"], "client disconnect");
+
+        let plain = anyhow::anyhow!("bad request");
+        let (status, body) = own_error_response(&plain);
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+
+    #[test]
+    fn own_head_writes_only_once_for_streams() {
+        use std::io::Read;
+        let read_server = |q: &ChatRequest| -> (bool, String) {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let mut server = l.accept().unwrap().0;
+            let out = own_head(&mut server, q);
+            drop(server);
+            let mut buf = String::new();
+            client.read_to_string(&mut buf).unwrap();
+            (out, buf)
+        };
+        let mut q = chat_request(br#"{"messages":[{"role":"user","content":"hi"}]}"#).unwrap();
+        q.stream = true;
+        q.head_sent = false;
+        let (out, buf) = read_server(&q);
+        assert!(out);
+        assert_eq!(buf.matches("HTTP/1.1 200 OK").count(), 1, "{buf}");
+        q.head_sent = true;
+        let (out, buf) = read_server(&q);
+        assert!(out);
+        assert!(buf.is_empty(), "{buf}");
+        q.stream = false;
+        q.head_sent = false;
+        let (out, buf) = read_server(&q);
+        assert!(!out);
+        assert!(buf.is_empty(), "{buf}");
+    }
+
+    #[test]
+    fn own_stopped_ends_a_written_stream_without_another_head() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut server = l.accept().unwrap().0;
+        let cancel = crate::cancel::CancellationToken::new();
+        cancel.cancel("client disconnect");
+        let err = cancelled(&cancel, crate::cancel::Boundary::Token);
+        let done = Done { prompt: 1, cached: 0, completion: 2, prefill_s: 0.0, finish: "cancelled", drafts: None };
+        let r = own_stopped(&mut server, err, true, done).unwrap();
+        assert_eq!(r.finish, "cancelled");
+        let _ = server.write_all(b"");
+        drop(server);
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        assert!(!out.starts_with("HTTP/"), "{out}");
+        let ev: serde_json::Value = serde_json::from_str(out.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(ev["error"]["type"], "cancelled");
+        assert_eq!(ev["abort"]["boundary"], "token");
+        assert_eq!(ev["abort"]["reason"], "client disconnect");
+
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client2 = std::net::TcpStream::connect(l2.local_addr().unwrap()).unwrap();
+        let mut server2 = l2.accept().unwrap().0;
+        let cancel2 = crate::cancel::CancellationToken::new();
+        cancel2.cancel("signal");
+        let err = cancelled(&cancel2, crate::cancel::Boundary::Chunk);
+        let done = Done { prompt: 1, cached: 0, completion: 0, prefill_s: 0.0, finish: "cancelled", drafts: None };
+        assert!(own_stopped(&mut server2, err, false, done).is_err());
     }
 }

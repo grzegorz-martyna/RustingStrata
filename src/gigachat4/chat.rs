@@ -217,9 +217,9 @@ pub fn parse_calls(text: &str) -> Option<(String, Vec<(String, String)>)> { crat
 
 /// Greedy decode of up to `n` tokens after `logits`; `piece` gets each new piece of text and returns false to stop.
 /// Returns the tokens and whether the model ended the reply itself.
-fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Constraint>, logits: Vec<f32>, n: usize, mut piece: impl FnMut(&str) -> bool) -> (Vec<u32>, bool) {
+fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::grammar::Constraint>, logits: Vec<f32>, n: usize, cancel: Option<&crate::cancel::CancellationToken>, mut piece: impl FnMut(&str) -> bool) -> (Vec<u32>, bool) {
     let (mut out, mut shown) = (vec![], 0);
-    let stopped = greedy_run(m, lim, logits, &tok.eos_ids(), n, |next| {
+    let stopped = greedy_run_cancel(m, lim, logits, &tok.eos_ids(), n, cancel, |next| {
         out.push(next);
         crate::term::decoded(1);
         let s = tok.decode(&out).unwrap_or_default();
@@ -235,10 +235,15 @@ fn decode(m: &mut GigaChat4Model, tok: &Tokenizer, lim: &mut Option<crate::gramm
 /// Greedy tokens after `logits`, up to `n` or an end token; `emit` gets each and returns false to stop. Returns
 /// whether the model ended the reply itself. With MTP and no grammar, each step drafts the token after its own and
 /// checks both in one trunk pass, so an accepted draft is a token for free.
-pub fn greedy_run(m: &mut GigaChat4Model, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, eos: &[u32], n: usize, mut emit: impl FnMut(u32) -> bool) -> bool {
+pub fn greedy_run(m: &mut GigaChat4Model, lim: &mut Option<crate::grammar::Constraint>, logits: Vec<f32>, eos: &[u32], n: usize, emit: impl FnMut(u32) -> bool) -> bool {
+    greedy_run_cancel(m, lim, logits, eos, n, None, emit)
+}
+
+fn greedy_run_cancel(m: &mut GigaChat4Model, lim: &mut Option<crate::grammar::Constraint>, mut logits: Vec<f32>, eos: &[u32], n: usize, cancel: Option<&crate::cancel::CancellationToken>, mut emit: impl FnMut(u32) -> bool) -> bool {
     // An accepted draft: already in the caches, and `logits` are those after it.
     let mut ahead = None;
     for i in 0..n {
+        if ahead.is_none() && let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         let (next, cached) = match ahead.take() { Some(d) => (d, true), None => (crate::grammar::greedy(lim, &mut logits), false) };
         if eos.contains(&next) { return true; }
         if !emit(next) { break; }
@@ -273,7 +278,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize) -> anyhow::Result<()> {
     anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     if std::env::var_os("STRATA_DS_TRACE").is_some() { crate::say!("prompt tokens: {ids:?}"); }
     let logits = m.prefill(&ids);
-    let (out, _) = decode(&mut m, &tok, &mut None, logits, n.min(max_ctx - ids.len()), show);
+    let (out, _) = decode(&mut m, &tok, &mut None, logits, n.min(max_ctx - ids.len()), None, show);
     if m.drafts.0 > 0 {
         crate::say!("\nMTP drafts accepted {}/{} ({:.1}%)", m.drafts.1, m.drafts.0, 100.0 * m.drafts.1 as f64 / m.drafts.0 as f64);
     }
@@ -312,7 +317,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool) -> anyhow::
         }
         let logits = m.prefill(&ids);
         let left = max_ctx - m.toks.len();
-        decode(&mut m, &tok, &mut None, logits, n.min(left), show);
+        decode(&mut m, &tok, &mut None, logits, n.min(left), None, show);
         println!();
     }
     Ok(())
@@ -328,7 +333,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     let mut m = GigaChat4Model::new(g)?;
     let max_ctx = m.cfg.n_ctx;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let think = q.think.unwrap_or(true) && q.reasoning_effort.as_deref() != Some("none");
         let text = render(&q.messages, &q.tools, think);
@@ -336,8 +341,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         anyhow::ensure!(ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_cancel(&ids[keep..], Some(cancel)) }) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -347,7 +355,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         // The prompt opens `<think>`: text up to `</think>` is reasoning, the answer starts after its blank line.
         let (mut reasoning, mut thinking, mut lead) = (String::new(), think, true);
         let d0 = m.drafts;
-        let (out, stopped) = decode(&mut m, tok, &mut lim, logits, n, |p| {
+        let (out, stopped) = decode(&mut m, tok, &mut lim, logits, n, Some(cancel), |p| {
             let mut p = p;
             if thinking {
                 let (r, rest) = match p.find(THINK_END) { Some(i) => (&p[..i], Some(&p[i + THINK_END.len()..])), None => (p, None) };
@@ -359,6 +367,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
             let t = hold.push(p);
             (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let calls = if tools { parse_calls(&hold.text) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {

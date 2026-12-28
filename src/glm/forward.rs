@@ -652,24 +652,34 @@ impl<'a> GlmModel<'a> {
 
     /// Feed prompt tokens; only the last one computes logits.
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// Feed prompt tokens, checking `cancel` at each prefill-chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
         let chunk: usize = std::env::var("STRATA_GLM_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
         if toks.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
         let (head, last) = toks.split_at(toks.len() - 1);
         if chunk > 1 {
             for c in head.chunks(chunk) {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
                 self.prefill_chunk(c);
                 crate::term::prefilled(c.len());
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             }
         } else {
             for &t in head {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
                 self.step_opt(t, false);
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             }
         }
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
         let out = self.step_opt(last[0], true);
         self.preload_hot();
-        out
+        Ok(out)
     }
 
     fn step_opt(&mut self, tok: u32, want: bool) -> Vec<f32> {

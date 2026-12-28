@@ -565,17 +565,24 @@ impl<'a> NemoModel<'a> {
     /// Run `toks` through the model; logits only for the last one. All but the last go in chunks of
     /// `STRATA_NEMO_CHUNK` tokens (default 1024; a tensor dump takes the prompt whole).
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// Run `toks` through the model, checking `cancel` at each prefill-chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> Result<Vec<f32>> {
         let chunk: usize = std::env::var("STRATA_NEMO_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(if self.dumping() { usize::MAX } else { 1024 });
         let mut done = 0;
         while done < toks.len() {
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             let n = (toks.len() - done).min(chunk.max(1));
             let last = done + n == toks.len();
             let out = self.forward(&toks[done..done + n], last);
             done += n;
-            if last { return out; }
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+            if last { return Ok(out); }
             crate::term::prefilled(n);
         }
-        vec![]
+        Ok(vec![])
     }
 
     /// `STRATA_NEMO_CHECK_DEV=1`: each all-device decode token is also run on the host path from the same state, and

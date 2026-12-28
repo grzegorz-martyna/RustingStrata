@@ -459,18 +459,25 @@ impl<'a> MuseModel<'a> {
     /// Feed a prompt (with optional projector embedding per token) and return the last token's logits.
     /// `flush` runs after every forwarded chunk when layer capture is enabled, so a drafter can
     /// consume captured features without holding the whole prompt in memory.
-    pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], mut flush: impl FnMut(&mut Self)) -> Vec<f32> {
-        let Some((last, head)) = seq.split_last() else { return Vec::new() };
+    pub fn prefill_seq_with(&mut self, seq: &[(u32, Option<&[f32]>)], flush: impl FnMut(&mut Self)) -> Vec<f32> {
+        self.prefill_seq_with_cancel(seq, None, flush).expect("prefill without cancellation")
+    }
+
+    pub fn prefill_seq_with_cancel(&mut self, seq: &[(u32, Option<&[f32]>)], cancel: Option<&crate::cancel::CancellationToken>, mut flush: impl FnMut(&mut Self)) -> Result<Vec<f32>> {
+        let Some((last, head)) = seq.split_last() else { return Ok(Vec::new()) };
         let chunk: usize = std::env::var("STRATA_MUSE_CHUNK").ok().or_else(|| std::env::var("STRATA_DS_CHUNK").ok())
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(256).max(1);
         for c in head.chunks(chunk) {
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             self.forward_seq(c, Want::None);
             crate::term::prefilled(c.len());
             if !self.capture_layers.is_empty() { flush(self); }
+            if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
         }
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
         let logits = self.forward_seq(std::slice::from_ref(last), Want::Last).into_iter().next().unwrap_or_default();
         if !self.capture_layers.is_empty() { flush(self); }
-        logits
+        Ok(logits)
     }
 
     pub fn prefill_seq(&mut self, seq: &[(u32, Option<&[f32]>)]) -> Vec<f32> {

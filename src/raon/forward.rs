@@ -1383,20 +1383,30 @@ impl<'a> RaonModel<'a> {
     }
 
     pub fn prefill(&mut self, toks: &[u32]) -> Vec<f32> {
-        let Some((&last, head)) = toks.split_last() else { return Vec::new() };
+        self.prefill_cancel(toks, None).expect("prefill without cancellation")
+    }
+
+    /// Feed prompt tokens, checking `cancel` at each prefill-chunk boundary.
+    pub fn prefill_cancel(&mut self, toks: &[u32], cancel: Option<&crate::cancel::CancellationToken>) -> anyhow::Result<Vec<f32>> {
+        let Some((&last, head)) = toks.split_last() else { return Ok(Vec::new()) };
         let chunk: usize = std::env::var("STRATA_DS_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
         if chunk > 1 && !self.trace {
             for c in head.chunks(chunk) {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
                 self.prefill_chunk(c);
                 crate::term::prefilled(c.len());
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             }
         } else {
             for &t in head {
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
                 self.step_opt(t, false);
                 crate::term::prefilled(1);
+                if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
             }
         }
-        self.step_opt(last, true)
+        if let Some(t) = cancel { t.check(crate::cancel::Boundary::Chunk)?; }
+        Ok(self.step_opt(last, true))
     }
 }
 

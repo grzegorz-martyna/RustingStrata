@@ -240,6 +240,7 @@ pub fn decode_with(
     smp: &mut Sampler,
     thinking_budget: usize,
     stops: &[String],
+    cancel: Option<&crate::cancel::CancellationToken>,
     mut piece: impl FnMut(Part, bool, &str) -> bool,
 ) -> (usize, bool) {
     if n == 0 || logits.is_empty() { return (0, false); }
@@ -266,6 +267,7 @@ pub fn decode_with(
     let mut pending = std::collections::VecDeque::<u32>::new();
     let mut i = 0usize;
     while i < n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         if eos.contains(&next) {
             if let Some(h) = &mut hold && !h.stopped && !h.rest().is_empty() {
                 let _ = piece(Part::Text, start, h.rest());
@@ -487,7 +489,7 @@ pub fn chat_image_opts(
         let left = m.max_ctx - m.toks.len();
         let mut last = Part::Text;
         let mut smp = opts.sampler.clone();
-        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], |p, start, s| {
+        (_, ended) = decode_with(&mut m, &tok, logits, n.min(left), &mut smp, opts.thinking_budget, &[], None, |p, start, s| {
             if start && p != last {
                 let on = crate::term::out();
                 print!("{}", match p { Part::Think if on => "\x1b[2m", Part::Think => "", _ if last == Part::Think && on => "\x1b[0m\n", _ => "\n" });
@@ -518,7 +520,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
     let (mut turn_ckpt, mut ckpt_imgs, mut cur_imgs): (Option<(Checkpoint, Vec<f32>)>, Vec<u64>, Vec<u64>) = (None, vec![], vec![]);
     let mut encoded: std::collections::HashMap<u64, ((usize, usize), Vec<Vec<f32>>)> = Default::default();
     let mut req_seq = 0u64;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         req_seq += 1;
         let effort = parse_effort(q.reasoning_effort.as_deref(), q.think, opts.think_default)?;
         let (mut grids, mut embs, mut hashes) = (vec![], vec![], vec![]);
@@ -549,21 +551,33 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let starts: Vec<usize> = (0..seq.len()).filter(|&i| seq[i].1.is_some() && (i == 0 || seq[i - 1].1.is_none())).collect();
         let same = |k: usize, cached: &[u64]| { let n = starts.iter().filter(|&&s| s < k).count(); cached.len() >= n && cached[..n] == hashes[..n] };
         let t = std::time::Instant::now();
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let (keep, logits) = crate::serve::alive_prompt(c, q, name, ids.len(), || if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
-            let k = m.toks.len();
-            crate::term::reused(k);
-            (k, m.prefill_embds(&seq[k..]))
-        } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
-            let k = ck.toks.len();
-            m.restore(ck);
-            crate::term::reused(k);
-            (k, if k == ids.len() { ck_logits.clone() } else { m.prefill_embds(&seq[k..]) })
-        } else {
-            m.reset();
-            crate::term::reused(0);
-            (0, m.prefill_embds(&seq))
-        });
+        let head_out = crate::serve::own_head(c, q);
+        let (keep, logits) = match crate::serve::alive_prompt(c, q, name, ids.len(), || -> anyhow::Result<(usize, Vec<f32>)> {
+            if m.toks.len() < ids.len() && ids.starts_with(&m.toks) && same(m.toks.len(), &cur_imgs) {
+                let k = m.toks.len();
+                crate::term::reused(k);
+                Ok((k, m.prefill_embds_cancel(&seq[k..], Some(cancel))?))
+            } else if let Some((ck, ck_logits)) = &turn_ckpt && ck.toks.len() <= ids.len() && ids.starts_with(&ck.toks) && same(ck.toks.len(), &ckpt_imgs) {
+                let k = ck.toks.len();
+                m.restore(ck);
+                crate::term::reused(k);
+                let logits = if k == ids.len() { ck_logits.clone() } else { m.prefill_embds_cancel(&seq[k..], Some(cancel))? };
+                Ok((k, logits))
+            } else {
+                m.reset();
+                crate::term::reused(0);
+                Ok((0, m.prefill_embds_cancel(&seq, Some(cancel))?))
+            }
+        }) {
+            Ok(x) => x,
+            Err(err) => {
+                m.reset();
+                turn_ckpt = None;
+                cur_imgs.clear();
+                ckpt_imgs.clear();
+                return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: 0, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None });
+            }
+        };
         cur_imgs = hashes;
         ckpt_imgs = cur_imgs.clone();
         turn_ckpt = Some((m.checkpoint(), logits.clone()));
@@ -578,7 +592,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
         let (mut content, mut reasoning, mut bodies) = (String::new(), String::new(), Vec::<String>::new());
         let mut alive = std::time::Instant::now();
         let d0 = m.drafts;
-        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, |p, start, s| {
+        let (count, stopped) = decode_with(&mut m, tok, logits, n, &mut smp, budget, &q.stop, Some(cancel), |p, start, s| {
             let key = match p {
                 Part::Call if tools => {
                     if start { bodies.push(String::new()); }
@@ -590,6 +604,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str, opts: Inkling2O
             };
             !q.stream || write!(c, "data: {}\n\n", chunk(json!({key: s}), None)).is_ok()
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: count, prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let calls: Vec<_> = bodies.iter().filter_map(|b| parse_call(b)).enumerate().map(|(k, (f, a))| {
             let mut c = json!({"id": format!("call_{req_seq}_{k}"), "type": "function", "function": {"name": f, "arguments": a}});
             if q.stream { c["index"] = k.into(); }

@@ -169,6 +169,7 @@ fn decode(
     lim: &mut Option<crate::grammar::Constraint>,
     mut logits: Vec<f32>,
     n: usize,
+    cancel: Option<&crate::cancel::CancellationToken>,
     drafts: &mut (usize, usize),
     mut piece: impl FnMut(&str) -> bool,
 ) -> (Vec<u32>, bool) {
@@ -185,7 +186,8 @@ fn decode(
         }
         true
     };
-    while out.len() < n {
+    'decode: while out.len() < n {
+        if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break; }
         let next = if lim.is_some() { crate::grammar::greedy(lim, &mut logits) } else { crate::ops::argmax(&logits) as u32 };
         if eos.contains(&next) { return (out, true); }
         out.push(next);
@@ -221,6 +223,7 @@ fn decode(
                 }
                 logits = next_logits;
                 for t in accepted {
+                    if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break 'decode; }
                     out.push(t);
                     if !emit(&out, &mut shown) { return (out, false); }
                     if out.len() >= n { return (out, false); }
@@ -236,6 +239,7 @@ fn decode(
                 drafts.1 += accepted.len();
                 logits = next_logits;
                 for t in accepted {
+                    if let Some(c) = cancel && c.check(crate::cancel::Boundary::Token).is_err() { break 'decode; }
                     out.push(t);
                     if !emit(&out, &mut shown) { return (out, false); }
                     if out.len() >= n { return (out, false); }
@@ -267,7 +271,7 @@ pub fn generate(g: &Gguf, prompt: &str, n: usize, draft_model: Option<&Path>) ->
     anyhow::ensure!(!ids.is_empty() && ids.len() < max_ctx, "{}", crate::serve::too_long(ids.len(), max_ctx));
     let logits = m.prefill(&ids);
     let mut drafts = (0, 0);
-    decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
+    decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), None, &mut drafts, show);
     println!();
     Ok(())
 }
@@ -308,7 +312,7 @@ pub fn chat(g: &Gguf, system: Option<String>, n: usize, think: bool, draft_model
         };
         let logits = m.prefill(&ids[keep..]);
         let mut drafts = (0, 0);
-        let (out, _) = decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), &mut drafts, show);
+        let (out, _) = decode(&mut m, df.as_mut(), &tok, &mut None, logits, n.min(max_ctx - ids.len()), None, &mut drafts, show);
         println!();
         let reply = tok.decode(&out).unwrap_or_default();
         let stored = if think { format!("{THINK_OPEN}{reply}") } else { reply };
@@ -324,7 +328,7 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
     let mut m = RaonModel::new(g)?;
     crate::serve::warm_up(tok, |ids| { m.prefill(ids); m.reset(); })?;
     let max_ctx = m.cfg.n_ctx;
-    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest| {
+    Ok(Box::new(move |c: &mut std::net::TcpStream, q: &crate::serve::ChatRequest, cancel: &crate::cancel::CancellationToken| {
         let think = q.think.unwrap_or(false);
         m.set_effort(q.reasoning_effort.as_deref(), think);
         let ids = tok.encode(&render(&q.messages, &q.tools, think, q.preserve_thinking))
@@ -333,8 +337,11 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let mut lim = crate::grammar::Constraint::new(q, tok)?;
         let t = std::time::Instant::now();
         let keep = if m.toks.len() < ids.len() && ids.starts_with(&m.toks) { m.toks.len() } else { m.reset(); 0 };
-        if q.stream && !q.head_sent { let _ = write!(c, "{}", crate::serve::sse_head(c)); }
-        let logits = crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill(&ids[keep..]) });
+        let head_out = crate::serve::own_head(c, q);
+        let logits = match crate::serve::alive_prompt(c, q, name, ids.len(), || { crate::term::reused(keep); m.prefill_cancel(&ids[keep..], Some(cancel)) }) {
+            Ok(x) => x,
+            Err(err) => return crate::serve::own_stopped(c, err, head_out, crate::serve::Done { prompt: ids.len(), cached: keep, completion: 0, prefill_s: t.elapsed().as_secs_f64(), finish: "cancelled", drafts: None }),
+        };
         let prefill_s = t.elapsed().as_secs_f64();
         let n = q.max_tokens.unwrap_or(usize::MAX).min(max_ctx - ids.len());
         let chunk = |d: serde_json::Value, fin: Option<&str>| json!({"object": "chat.completion.chunk", "model": name, "choices": [{"index": 0, "delta": d, "finish_reason": fin}]});
@@ -342,10 +349,15 @@ pub fn serve<'a>(g: &'a Gguf, tok: &'a Tokenizer, name: &'a str) -> anyhow::Resu
         let mut hold = crate::chat::Hold::new(tools, q.stop.clone()).tagged(CALL_TAG);
         let mut alive = std::time::Instant::now();
         let mut drafts = (0, 0);
-        let (out, stopped) = decode(&mut m, None, &tok, &mut lim, logits, n, &mut drafts, |p| {
+        let (out, stopped) = decode(&mut m, None, &tok, &mut lim, logits, n, Some(cancel), &mut drafts, |p| {
             let t = hold.push(p);
             (!q.stream || if t.is_empty() { crate::serve::held(c, &mut alive) } else { write!(c, "data: {}\n\n", chunk(json!({"content": t}), None)).is_ok() }) && !hold.stopped
         });
+        if cancel.cancelled() {
+            let err = crate::serve::cancelled(cancel, crate::cancel::Boundary::Token);
+            let d = crate::serve::Done { prompt: ids.len(), cached: keep, completion: out.len(), prefill_s, finish: "cancelled", drafts: None };
+            return crate::serve::own_stopped(c, err, head_out, d);
+        }
         let calls = if tools { parse_calls(&hold.text) } else { None };
         let done = if calls.is_some() { "tool_calls" } else if stopped || hold.stopped { "stop" } else { "length" };
         let calls_json = |(content, calls): &(String, Vec<(String, String)>), stream: bool| {
