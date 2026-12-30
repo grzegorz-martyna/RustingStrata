@@ -55,6 +55,12 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - `src/exl3/qwen4.rs` implements the Qwen4 EXL3 text runtime: HF `config.json` probe, `model.language_model.*` + `lm_head` weight selection (ignores `model.visual.*`/`mtp.*`), plain F16/BF16 dense tensors, EXL3/EXL3-KFC trellis linear layers via CPU or CUDA backend, GatedResidual hyper-connections, PLE (ngram sidecar lookup, grouped norms, dilated causal conv), Gated Delta Net, QSA block-sparse full attention with KVarN-backed KV tiles (`TilePool` per full-attn layer, `STRATA_EXL3_KVARN` override, default `kvarn4v2`), and MoE routing/SwiGLU/shared expert.
 - `src/exl3/chat.rs` provides the `serve::Own` chat handler: Qwen4 template with reasoning effort/think, sampling overrides, grammar/logit bias, stops, tool calls, reasoning/answer split, streaming + non-stream JSON, `include_usage`, SSE keep-alive, `--thinking-budget`/request budget forcing the bare `</think>` close, cancellation checks each token and `m.reset()` tile release on abort/disconnect/error.
 - `src/main.rs` dispatches EXL3 checkpoint directories (`serve::is_exl3_dir`) in `serve`/`/api/load`/model resolution to `serve_exl3_model` (`--gpu` selects CUDA `Gpu`, otherwise CPU; tokenizer from HF dir; `--ctx` clamped to model max position embeddings; `--thinking-budget` passed through).
+- Current CUDA limitation (2026-12-30): `serve --gpu` on an EXL3 Qwen4 checkpoint accelerates only the EXL3 linear
+  matvecs/GEMMs. Uploaded module/expert buffers sit in a byte-budgeted LRU cache whose default is 1 GiB
+  (`STRATA_EXL3_GPU_CACHE_MB` raises it); there is no persistent GPU-resident expert placement/offload table, so
+  on a 6 GB GTX 1660 with the ~14 GB checkpoint experts churn and re-upload over PCIe. Dense F16 tensors,
+  attention/GDN/PLE/KVarN attention and sampling still run on the CPU, and each linear call does host↔device
+  copies. Measured smoke speed was ~0.3 tok/s decode / ~0.2–0.3 tok/s prefill.
 - Details: `docs/exl3-qwen4-impl.md`.
 
 ## Verification done
@@ -79,15 +85,19 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
   - client disconnect during prefill: abort at token boundary, `finish=cancelled`, KVarN reset.
 - Ring-codec + `rs-bench` pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev embedding::` -> 5 passed, 1 ignored; ignored `real_checkpoint_embedding_and_ngram_lookup` passed against full local Qwen4 (rms values above); `cargo test --bin rustingstrata --profile dev bench_tests` -> 9 passed; `dockerignore_tests` -> 2 passed; `target/debug/rs-bench --help` and greedy `--temp 0.5` rejection verified.
 
-## Remaining tasks / validation
+## Remaining tasks (in order)
 
-1. Run the full unfiltered test suites if desired (`cargo test --lib --profile dev`, full `cargo test`): targeted suites above pass; `exl3::cli::tests::inspect_reports_honest_memory_ragged_and_cpu_smoke` is slow (~4 min in debug, investigate why if CI time matters).
-2. Real hardware validation (blocked here: no CUDA runtime/GPU):
-   - Compile/execute `exl3_kernels.cu` via NVRTC and run `rustingstrata exl3 --smoke` CUDA vs CPU parity on a real checkpoint.
-   - Add CUDA ring-decode kernels for token-embedding/n-gram tables and compare them with the CPU `embedding.rs` path.
-   - Run `rs-bench`/`bench` and `kl --ref` against real models on GPU; update numbers/docs if needed.
-3. Engine integration follow-ups:
-   - EXL3 Qwen4 is wired into `serve`; `generate`/`chat` CLI paths for EXL3 directories and CUDA ring-decode kernels remain follow-ups. The GGUF `gpu_model` engine still uses legacy KV cache formats and GGUF weights.
-   - Token-embedding and n-gram ring-codec lookup is implemented on CPU (`Exl3Model::token_embedding_lookup`, `Exl3Model::ngram_lookup`, `NgramEmbeddingTable`); CLI flags for embedding smoke lookup are optional.
-4. Docs check for any stale references (`docs/HOSTING.md` updated; old benchmark docs keep historical commands).
-5. Commit changes in focused conventional commits (earlier commits pushed through `b1c10dab`; EXL3 Qwen4 runtime + serve commit follows this pass).
+1. **Full EXL3 and KVarN implementation** (next task):
+   - Add GPU-resident expert placement/cache with CPU offload for EXL3 Qwen4 MoE (similar to the GGUF expert
+     cache) instead of the current 1 GiB LRU upload cache; keep hot dense modules resident too.
+   - Move attention/GDN/PLE/norm/MoE routing and KVarN tile quantize/dequantize/attention onto CUDA, add CUDA
+     ring-codec decode for token embeddings and n-grams, and avoid per-call host↔device round-trips.
+   - Wire `generate`/`chat` CLI dispatch for EXL3 directories alongside `serve`; run CUDA/CPU numeric parity and
+     real-checkpoint `bench`/`kl` validation; add hardware results to docs.
+2. **Make KVarN part of the normal `--kv` args**:
+   - Integrate `TilePool` and multi-bit KVarN specs into the GGUF `gpu_model` KV allocation and attention path.
+   - Expose KVarN specs through `--kv` (including `--k`/`--v`, presets and router files), with validation,
+     capacity/workspace accounting, and clear errors/fallback for unsupported combinations.
+3. **Clean up and fix all documentation** (last task):
+   - Audit every doc against the implemented CLI/flags/runtime, remove stale or contradictory claims, and align
+     README/status/roadmap/usage/server/quantization docs.
