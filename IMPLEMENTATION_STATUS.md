@@ -1,6 +1,6 @@
 # Implementation status
 
-Last updated: 2026-12-25. Earlier workstreams committed/pushed through `db5a6d9b`; ring-codec embedding and `rs-bench` compatibility are in this pass.
+Last updated: 2026-12-30. Earlier workstreams committed/pushed through `b1c10dab`; EXL3 Qwen4 runtime and `serve` integration are in this pass.
 
 ## Done
 
@@ -49,6 +49,14 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Real full checkpoint validation on `/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw` (CPU): 4 token embedding ids decoded to `2048` values, rms `6.56e-3`; n-gram lookup `16` heads x `128`, `K=8`, 128 shards, `4096` values, rms `2.51e-1`, deterministic.
 - `src/bin/rs-bench.rs -> ../main.rs` plus `normalize_rs_bench_args` and clap short/visible aliases provide the `rs-bench` benchmark and `--kl-div --ref-logits` invocation; `bench`/`kl` reject nonzero `--temp`/`--think-temp`/`--answer-temp`. Embedded `include_str!` paths use `CARGO_MANIFEST_DIR` and the dockerignore test extractor recognizes them.
 
+
+## EXL3 Qwen4 runtime and serve integration (2026-12-30)
+
+- `src/exl3/qwen4.rs` implements the Qwen4 EXL3 text runtime: HF `config.json` probe, `model.language_model.*` + `lm_head` weight selection (ignores `model.visual.*`/`mtp.*`), plain F16/BF16 dense tensors, EXL3/EXL3-KFC trellis linear layers via CPU or CUDA backend, GatedResidual hyper-connections, PLE (ngram sidecar lookup, grouped norms, dilated causal conv), Gated Delta Net, QSA block-sparse full attention with KVarN-backed KV tiles (`TilePool` per full-attn layer, `STRATA_EXL3_KVARN` override, default `kvarn4v2`), and MoE routing/SwiGLU/shared expert.
+- `src/exl3/chat.rs` provides the `serve::Own` chat handler: Qwen4 template with reasoning effort/think, sampling overrides, grammar/logit bias, stops, tool calls, reasoning/answer split, streaming + non-stream JSON, `include_usage`, SSE keep-alive, `--thinking-budget`/request budget forcing the bare `</think>` close, cancellation checks each token and `m.reset()` tile release on abort/disconnect/error.
+- `src/main.rs` dispatches EXL3 checkpoint directories (`serve::is_exl3_dir`) in `serve`/`/api/load`/model resolution to `serve_exl3_model` (`--gpu` selects CUDA `Gpu`, otherwise CPU; tokenizer from HF dir; `--ctx` clamped to model max position embeddings; `--thinking-budget` passed through).
+- Details: `docs/exl3-qwen4-impl.md`.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -64,6 +72,11 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Qwen4 token-embedding pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev exl3:: -- --skip inspect_reports_honest_memory_ragged_and_cpu_smoke` -> 39 passed. Release CLI on `/home/grzes/lama/models/Qwen4-35B-A3B-exl3-3.17bpw`:
   - `exl3 --backend cpu --json`: opened 31,923 linear modules + 1 token embedding (excluded); embedding `248320x776` I16 + `[8,256]` F16, `K=6` `mul1`, `hidden=2048`, total 385,396,736 B; host aux 21,226,387,765 B; ~1.6 s / ~432 MiB RSS.
   - `exl3 --backend cpu --smoke --smoke-rows 2`: exit 0, default smoke selected `model.language_model.layers.0.mlp.experts.0.down_proj`, CPU rows=2 values=4096 finite=true passed=true; ~1.5 s / ~422 MiB RSS.
+- EXL3 Qwen4 runtime/serve pass: `cargo check --all-targets --profile dev` passes; `cargo test --lib --profile dev exl3::` -> 57 passed, 1 ignored (slow CLI inspect test); `cargo test --lib --profile dev serve::` -> 27 passed. Release `rustingstrata serve` on local Qwen4 `3.17bpw` with CUDA:
+  - non-stream `/v1/chat/completions` (`reasoning_effort:off`, `max_tokens:2`): `content:"4"`, `finish_reason:"stop"`, usage 33/1.
+  - stream with history reuse: `content:"6"`, `cached_tokens:34`, `include_usage` chunk, `[DONE]`.
+  - stream `reasoning_effort:high`, `thinking_budget:1`, `max_tokens:4`: `reasoning_content:"The"`, forced bare `</think>`, `content:"Hi!"`, `finish_reason:"length"`.
+  - client disconnect during prefill: abort at token boundary, `finish=cancelled`, KVarN reset.
 - Ring-codec + `rs-bench` pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev embedding::` -> 5 passed, 1 ignored; ignored `real_checkpoint_embedding_and_ngram_lookup` passed against full local Qwen4 (rms values above); `cargo test --bin rustingstrata --profile dev bench_tests` -> 9 passed; `dockerignore_tests` -> 2 passed; `target/debug/rs-bench --help` and greedy `--temp 0.5` rejection verified.
 
 ## Remaining tasks / validation
@@ -73,8 +86,8 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
    - Compile/execute `exl3_kernels.cu` via NVRTC and run `rustingstrata exl3 --smoke` CUDA vs CPU parity on a real checkpoint.
    - Add CUDA ring-decode kernels for token-embedding/n-gram tables and compare them with the CPU `embedding.rs` path.
    - Run `rs-bench`/`bench` and `kl --ref` against real models on GPU; update numbers/docs if needed.
-3. Engine integration follow-ups (not wired into live inference yet):
-   - Live GGUF-only loader/engine still uses existing KV cache and GGUF weights; KVarN `TilePool` and EXL3 `Exl3Linear`/`Exl3Backend` are library/CLI seams. Wiring KVarN into `gpu_model` KV allocation/attention and EXL3 into model weight loading remains a larger follow-up.
-   - Token-embedding and n-gram ring-codec lookup is a library API (`Exl3Model::token_embedding_lookup`, `Exl3Model::ngram_lookup`, `NgramEmbeddingTable`); CLI flags for embedding smoke lookup are optional follow-up.
+3. Engine integration follow-ups:
+   - EXL3 Qwen4 is wired into `serve`; `generate`/`chat` CLI paths for EXL3 directories and CUDA ring-decode kernels remain follow-ups. The GGUF `gpu_model` engine still uses legacy KV cache formats and GGUF weights.
+   - Token-embedding and n-gram ring-codec lookup is implemented on CPU (`Exl3Model::token_embedding_lookup`, `Exl3Model::ngram_lookup`, `NgramEmbeddingTable`); CLI flags for embedding smoke lookup are optional.
 4. Docs check for any stale references (`docs/HOSTING.md` updated; old benchmark docs keep historical commands).
-5. Commit changes in focused conventional commits (earlier `876b1e37`, `5a1d6a9b`, `db5a6d9b` pushed; ring-codec + `rs-bench` commit follows this pass).
+5. Commit changes in focused conventional commits (earlier commits pushed through `b1c10dab`; EXL3 Qwen4 runtime + serve commit follows this pass).

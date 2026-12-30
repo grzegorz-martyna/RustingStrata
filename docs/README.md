@@ -8,6 +8,7 @@ Install/quick start/headline numbers: [README](../README.md). Implementation sta
 |---|---|
 | [USAGE.md](USAGE.md) | Commands, flags, server API, chat page, prompt cache, several GPUs |
 | [QUANTIZATION.md](QUANTIZATION.md) | KVarN KV presets/tags/pool and EXL3 loader/mixed-K MoE/CUDA seam |
+| [exl3-qwen4-impl.md](exl3-qwen4-impl.md) | EXL3 Qwen4 runtime layout/math and KVarN mapping |
 | [SERVER.md](SERVER.md) | Cancellation boundaries, abort metadata, Docker/Compose/systemd shutdown |
 | [HOSTING.md](HOSTING.md) | Keys, limits, parallel requests, TLS, systemd, Docker |
 | [CALIBRATION.md](CALIBRATION.md) | `rustingstrata calibrate` and its file |

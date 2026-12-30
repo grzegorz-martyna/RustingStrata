@@ -6216,14 +6216,25 @@ impl Serving {
         models().into_iter().find(|(id, t, _)| named(&t.path) || want == id).map(|m| m.1).filter(not_loaded)
     }
 
-    /// Adds a GGUF file from anywhere on this computer to the list (`/api/load` with `path`). Only the file's
-    /// first four bytes are read, so the route tells a caller no more than whether a path is a GGUF file.
+    /// Adds a GGUF file or EXL3 checkpoint directory from anywhere on this computer to the list (`/api/load` with
+    /// `path`).
     fn add(&self, p: &Path) -> anyhow::Result<()> {
-        gguf_file(p)?;
+        model_path(p)?;
         let mut x = self.extra.lock().unwrap();
         if !x.iter().any(|q| same_file(q, p)) { x.push(p.to_path_buf()); }
         Ok(())
     }
+}
+
+/// Checks a path `/api/load` was given: a full path to a GGUF file, or an EXL3 checkpoint directory. Only the first
+/// four bytes of a GGUF are read, so a caller learns no more than whether a path is a loadable model.
+fn model_path(p: &Path) -> anyhow::Result<()> {
+    anyhow::ensure!(p.is_absolute(), "{}: give the full path of the file or EXL3 directory", p.display());
+    if p.is_dir() {
+        anyhow::ensure!(rusting_strata::serve::is_exl3_dir(p), "{}: not an EXL3 checkpoint directory", p.display());
+        return Ok(());
+    }
+    gguf_file(p)
 }
 
 /// Checks a path `/api/load` was given: a full path to a GGUF file. Only the first four bytes are read, so a caller
@@ -6719,7 +6730,7 @@ fn offered(dir: &Path, model: Option<&PathBuf>, extra: &[PathBuf], routed: &[Rou
 /// the hub cache or the models folder `dir`, else downloaded into `dir` as the page's downloads are.
 fn resolve_model(model: &str, base: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
     let p = base.join(model);
-    if p.is_file() { return Ok(p); }
+    if p.is_file() || rusting_strata::serve::is_exl3_dir(&p) { return Ok(p); }
     let (repo, file, tag) = match model.split_once(':') {
         Some((repo, tag)) => (repo, None, tag),
         None => match model.match_indices('/').nth(1) { Some((i, _)) => (&model[..i], Some(&model[i + 1..]), ""), None => (model, None, "") },
@@ -6777,8 +6788,68 @@ fn default_target(m: &str, routed: &[Routed], base: &Path, dir: &Path) -> anyhow
 }
 
 // Return the context the runner actually used. It can differ from the server's --ctx default.
+/// Serve an EXL3 Qwen4 checkpoint directory through the `Own` chat handler (CPU or CUDA EXL3 backend, KVarN KV).
+fn serve_exl3_model(target: &ModelTarget, engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<(Next, usize)> {
+    let model = target.path.as_path();
+    let name = s.name(target);
+    say!("loading {} (EXL3 Qwen4)", model.display());
+    let cfg = rusting_strata::exl3::qwen4::probe(model)?;
+    let tok = Tokenizer::from_hf_dir(model)?;
+    let max_ctx = rusting_strata::ctx_limit(cfg.max_position_embeddings);
+    {
+        let mut st = s.stats.lock().unwrap();
+        st.unload(Some(name.clone()));
+        st.file = stem(model);
+        st.ctx = max_ctx;
+        st.ctx_train = Some(cfg.max_position_embeddings as u64);
+        st.ram_cap = engine.ram_cap();
+    }
+    let (kind, gpu, device_name) = if engine.gpu {
+        let dev = engine.device.first().copied().unwrap_or(0);
+        let g = rusting_strata::cuda::Gpu::new(dev)?;
+        let device = rusting_strata::backend::Backend::device(&g);
+        (rusting_strata::exl3::Exl3BackendKind::Cuda, Some(std::sync::Arc::new(g)), device)
+    } else {
+        (rusting_strata::exl3::Exl3BackendKind::Cpu, None, String::new())
+    };
+    let backend = if engine.gpu { "cuda" } else { "cpu" };
+    let chat = rusting_strata::exl3::chat::serve(
+        model, &tok, &name, kind, gpu, engine.sampler(), engine.seed, engine.think_default,
+        engine.preserve_thinking, engine.thinking_budget, max_ctx,
+    )?;
+    let mut l = Loaded { r: Runner::Own(chat), tok: &tok, tpl: Template::Qwen4 { effort: None }, jinja: None, name: name.clone(), target: target.clone() };
+    {
+        let mut st = s.stats.lock().unwrap();
+        st.loading = false;
+        st.finish_request();
+        st.backend = backend.into();
+        st.device = device_name;
+        st.ctx = max_ctx;
+        st.slots = 1;
+        st.own = true;
+        st.efforts = effort_levels("", l.tpl, None);
+    }
+    say!("loaded {}", l.name);
+    if let Some(mut w) = w.take() {
+        let b = json!({"loaded": l.name}).to_string();
+        let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+    }
+    let next = s.serve(Some(&mut l), &engine);
+    let ctx = {
+        let mut st = s.stats.lock().unwrap();
+        let ctx = st.ctx;
+        st.unload(None);
+        ctx
+    };
+    if let Err(e) = l.r.finish() { say!("{e:#}"); }
+    Ok((next, ctx))
+}
+
 fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Option<TcpStream>) -> anyhow::Result<(Next, usize)> {
     let model = target.path.as_path();
+    if rusting_strata::serve::is_exl3_dir(model) {
+        return serve_exl3_model(target, engine, s, w);
+    }
     say!("loading {}", model.display());
     let name = s.name(target);
     {
@@ -7166,7 +7237,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if !idle.is_null() && idle.as_u64().is_none() { return send(&mut w, "400 Bad Request", json!({"error": {"message": "auto_unload must be a whole number of seconds (0: never)", "type": "invalid_request_error"}})); }
             // `path` names a file outside the models folder; check it before adding so bad options do not register it.
             let path = v["path"].as_str().map(PathBuf::from);
-            if let Some(p) = &path && let Err(err) = gguf_file(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
+            if let Some(p) = &path && let Err(err) = model_path(p) { return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})); }
             let target = match &path {
                 Some(p) => Some(ModelTarget::by_path(p.clone(), &s.routed)),
                 None => s.models().into_iter().find(|m| m.0 == id).map(|m| m.1),

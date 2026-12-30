@@ -7,10 +7,12 @@
 //! `EXL3_MIX` per-expert mixed-K/half-bit MoE with `.mul1` metadata, and header-authoritative padded PLE tables).
 
 pub mod backend;
+pub mod chat;
 pub mod cli;
 pub mod codebook;
 pub mod embedding;
 pub mod format;
+pub mod qwen4;
 pub mod runtime;
 pub mod safetensors;
 pub mod trellis;

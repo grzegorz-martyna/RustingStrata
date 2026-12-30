@@ -4,8 +4,8 @@ Two subsystems are implemented as library modules with tests and explicit seams:
 
 | Subsystem | Source | Status |
 |---|---|---|
-| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. The live `serve` cache still selects legacy cache formats with `--kv`/`--k`/`--v`. |
-| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI. Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` and local Qwen4 `3.17bpw` layouts. The live GGUF engine loader remains GGUF-only. |
+| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. Used for full-attention KV in the EXL3 Qwen4 runtime (`STRATA_EXL3_KVARN`, default `kvarn4v2`); the GGUF `serve` cache still selects legacy formats with `--kv`/`--k`/`--v`. |
+| EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis backend, `rustingstrata exl3` CLI, and Qwen4 EXL3 runtime + `serve` chat handler (`src/exl3/{qwen4,chat}.rs`). Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` and local Qwen4 `3.17bpw` layouts. The GGUF engine loader remains GGUF-only; EXL3 checkpoint directories dispatch to the Qwen4 runtime. |
 
 ## KVarN
 
@@ -55,4 +55,4 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 
 Honest memory report: `Exl3Model::plan_residency` and `rustingstrata exl3` print weights, codebook LUTs, aux tables, host workspace, device weights, device workspace, device overhead, total RAM and total/budget VRAM. Mixed-K reporting compares actual ragged bytes against max-width padded bytes.
 
-Caveat: CUDA kernel execution and CUDA/CPU numeric parity are not verified here (no GPU/CUDA runtime). CPU reference paths, schema/header handling, inspect/smoke mechanics and unit tests are verified against the local Qwen4 `3.17bpw` headers and CLI smoke path. Ring-codec decode/lookup is implemented on CPU in `src/exl3/embedding.rs` and validated numerically against the full local Qwen4 `3.17bpw` checkpoint (4 token-embedding rows rms `6.56e-3`; n-gram lookup 16 heads x 128 with K=8 over 128 shards, 4096 values rms `2.51e-1`), but is not yet wired into the live `generate`/`serve` engine or given a CUDA decode kernel.
+Caveat: CUDA/CPU numeric parity of the EXL3 kernel is not bit-verified here, and ring-codec decode/lookup has no CUDA kernel (CPU mmap decode). Qwen4 EXL3 `serve` was smoke-tested end-to-end on the local `3.17bpw` checkpoint with CUDA (non-stream, stream + prefix cache reuse, thinking budget, client-disconnect cancellation); token-embedding and n-gram ring-codec lookup were validated numerically against the same checkpoint (4 token-embedding rows rms `6.56e-3`; n-gram lookup 16 heads x 128 with K=8 over 128 shards, 4096 values rms `2.51e-1`). `generate`/`chat` CLI paths for EXL3 directories are not wired; `serve` is. Runtime details: [exl3-qwen4-impl.md](exl3-qwen4-impl.md).
