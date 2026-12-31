@@ -43,8 +43,12 @@ before it ships.
 
 1. **Full EXL3 + KVarN implementation.** Finish the EXL3 Qwen4 runtime as a production path: GPU-resident
    expert placement/cache with CPU offload (like the GGUF engine), CUDA attention/KVarN tiles, CUDA ring-codec
-   decode for token embeddings and n-grams, no per-call host round-trips, plus `generate`/`chat` dispatch,
-   parity checks, and benchmarks. Current `serve` support is correctness/smoke level (~0.3 tok/s on a 6 GB GTX 1660).
+   decode for token embeddings and n-grams, no per-call host round-trips, plus parity checks and benchmarks.
+   Done: dense weights in checkpoint precision on CUDA, fused expert SwiGLU, pinned hot non-expert modules/dense
+   weights with an auto free-VRAM budget and `BackendStats`, and `generate`/`chat` dispatch. Still CPU: attention,
+   GDN, PLE, norms, MoE routing, KVarN tiles/attention, ring-codec decode, and per-linear activation copies; the
+   routed-expert cache is plain LRU within the remaining budget. CUDA serving remains correctness/smoke level
+   (~0.3 tok/s on a 6 GB GTX 1660 before this pass) until attention/KVarN move to the device and parity is run.
 2. **Make KVarN part of the normal `--kv` args.** Wire `TilePool`/multi-bit KVarN specs into the GGUF `gpu_model`
    KV allocation and attention path, expose the specs through `--kv` (including `--k`/`--v`, presets and router
    files), with validation and clear fallback/errors.

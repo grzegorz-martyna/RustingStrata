@@ -71,14 +71,18 @@ Legacy llama-perplexity `--kld-base` and `tools/kld_compare.py` remain supported
 
 | Area | Support | Entry point |
 |---|---|---|
-| KVarN KV | variance-normalized block-aligned tiles; symmetric/asymmetric K/V bitwidths, group presets, reference f16 fallback, tagged tiles, fixed decode workspace subtracted before capacity, ref-counted shared prefixes, rollback/commit, cancellation cleanup | `src/kvarn/`, library API + tests; server's live cache still uses the `--kv` options below |
-| EXL3 weights | all declared rates (`1-8` bits and half-bit `1.5/2.5/3.5`), procedural codebooks (`3inst`, `mcg`, `mul1`), tail-biting trellis + `H_128`, per-expert mixed-K/half-bit ragged table without padding, safetensors multi-shard loader, host/device residency accounting, CPU reference + CUDA fused trellis GEMV/GEMM | `src/exl3/`, `src/cuda/exl3*.rs/.cu`, `rustingstrata exl3` |
+| KVarN KV | variance-normalized block-aligned tiles; symmetric/asymmetric K/V bitwidths, group presets, reference f16 fallback, tagged tiles, fixed decode workspace subtracted before capacity, ref-counted shared prefixes, rollback/commit, cancellation cleanup | `src/kvarn/`, library API + tests; used for EXL3 Qwen4 full-attention KV (`STRATA_EXL3_KVARN`, default `kvarn4v2`); the GGUF server's live cache uses the `--kv` options below |
+| EXL3 weights | all declared rates (`1-8` bits and half-bit `1.5/2.5/3.5`), procedural codebooks (`3inst`, `mcg`, `mul1`), tail-biting trellis + `H_128`, per-expert mixed-K/half-bit ragged table without padding, safetensors multi-shard loader, host/device residency accounting, CPU reference + CUDA fused trellis GEMV/GEMM, CUDA dense GEMV/GEMM, fused expert SwiGLU, pinned hot modules + auto-sized device budget | `src/exl3/`, `src/cuda/exl3*.rs/.cu`, `rustingstrata exl3`, `serve`/`generate`/`chat` for Qwen4 EXL3 directories |
 
 ```bash
 # Inspect an EXL3 checkpoint: rates/codebooks, ragged mixed-K savings, honest RAM/VRAM, optional smoke forward.
 rustingstrata exl3 --model /path/to/checkpoint --vram-mb 8192 --host-workspace-mb 256
 rustingstrata exl3 --model /path/to/checkpoint --backend auto --smoke --smoke-rows 1
 rustingstrata exl3 --model /path/to/checkpoint --json --list
+
+# Serve/generate/chat a Qwen4 EXL3 checkpoint directory (text only; --gpu selects CUDA).
+rustingstrata serve --model /path/to/Qwen4-EXL3 --gpu
+rustingstrata generate --model /path/to/Qwen4-EXL3 --prompt "The capital of France is" -n 32 --gpu
 ```
 
 Live engine KV options: `--kv f16|q8|q5|q4|q2|turbo4|turbo4-3|turbo4-2|turbo3|turbo2|turbo3-2`, plus `--k`/`--v` on CUDA. Details: [docs/QUANTIZATION.md](docs/QUANTIZATION.md), [docs/USAGE.md](docs/USAGE.md#kv-cache).
@@ -89,7 +93,7 @@ Live engine KV options: `--kv f16|q8|q5|q4|q2|turbo4|turbo4-3|turbo4-2|turbo3|tu
 |---|---|
 | `SIGINT` / `SIGTERM` | Shared cancellation token: new requests get `503`; active prefills stop at the next chunk boundary and decode stops at the next token boundary; shared KV prefixes stay, unshared tiles are recycled |
 | Client closes HTTP/SSE connection | Per-request cancellation token cancels that request at the next chunk/token boundary |
-| Abort disclosure | Log line `abort: stopped at a chunk|token boundary (reason)`; stream error event/JSON carries `"abort": {"boundary", "reason", "message"}`, usage `finish` is `"abort"` |
+| Abort disclosure | Log line `abort: stopped at a chunk|token boundary (reason)`; stream error event/JSON carries `"abort": {"boundary", "reason", "message"}`; usage `finish` is `"abort"` for the main GGUF engine and `"cancelled"` for `Own` handlers (e.g. EXL3 Qwen4) |
 | Docker | Exec-form `ENTRYPOINT ["rustingstrata"]`, `STOPSIGNAL SIGTERM`; Compose sets `stop_grace_period: 30s` |
 
 ```bash
@@ -110,6 +114,7 @@ See [docs/SERVER.md](docs/SERVER.md), [docs/HOSTING.md](docs/HOSTING.md) for key
 | [docs/HOSTING.md](docs/HOSTING.md) | Keys, limits, parallel requests, TLS, systemd, Docker |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Measure/compare method and history |
 | [docs/COMPARING.md](docs/COMPARING.md) | Bench and KL workflow against llama.cpp/reference files |
+| [docs/CRITICAL_FINDINGS.md](docs/CRITICAL_FINDINGS.md) | Out-of-scope critical bugs/vulnerabilities found during the EXL3 pass |
 | [docs/MODELS.md](docs/MODELS.md) | Supported architectures/GGUF types |
 | [docs/CALIBRATION.md](docs/CALIBRATION.md) | `rustingstrata calibrate` |
 | [docs/RPC.md](docs/RPC.md), [docs/VISION.md](docs/VISION.md), [docs/LORA.md](docs/LORA.md) | RPC, image input, LoRA |

@@ -1,6 +1,7 @@
 # Implementation status
 
-Last updated: 2026-12-30. Earlier workstreams committed/pushed through `b1c10dab`; EXL3 Qwen4 runtime and `serve` integration are in this pass.
+Last updated: 2026-12-31. Earlier workstreams committed/pushed through `b1c10dab`; this pass lands dense/CUDA weight
+fusion, hot-module placement and EXL3 `generate`/`chat` dispatch.
 
 ## Done
 
@@ -63,6 +64,14 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
   copies. Measured smoke speed was ~0.3 tok/s decode / ~0.2–0.3 tok/s prefill.
 - Details: `docs/exl3-qwen4-impl.md`.
 
+## EXL3 dense/CUDA path, device placement and CLI dispatch (2026-12-31)
+
+- `src/exl3/backend.rs`: `DenseWeight` (`F32`/raw `F16`/`BF16` words, `from_store`, `from_le_bytes`, `to_le_bytes`, `forward_cpu`), default CPU `forward_dense` / `forward_swiglu` / `pin_linear` / `pin_dense` / `stats`, and `BackendStats` (resident, budget, pinned, cached modules/dense, hits, misses, upload bytes, evictions). 6 backend tests.
+- `src/cuda/exl3_kernels.cu` + `src/cuda/exl3.rs`: new kernels `exl3_dense_gemv`, `exl3_dense_gemm` (checkpoint-precision F32/F16/BF16) and `exl3_swiglu`; one byte-budgeted LRU for EXL3 modules and dense weights; pinned entries are never evicted and pinning is admitted only while the pinned set fits the budget (beyond that modules stay evictable LRU); `pin_linear`/`pin_dense`; `forward_dense`; fused `forward_swiglu` (one upload/download for gate/up/down); counters + `stats()`; default budget = free VRAM - `min(reserve, free/4)` with 512 MiB reserve (`STRATA_EXL3_GPU_RESERVE_MB`), `STRATA_EXL3_GPU_CACHE_MB` overrides; budget logged at backend creation. 12 `cuda::exl3` tests including NVRTC compile for `sm_75` and `sm_80`.
+- `src/exl3/qwen4.rs`: dense linears stay in checkpoint precision (local `3.17bpw`: ~0.78 GB F16 vs ~1.55 GB as f32); dense forwards go through `forward_dense`; all-EXL3 routed and shared experts use fused `forward_swiglu`; `pin_hot` pins every non-expert EXL3 module and dense linear at open (routed experts stay LRU); `backend_stats()`, `host_dense_bytes()` and a `STRATA_VERBOSE=1` load summary. 12 `exl3::qwen4` tests (incl. F16 load/dot, dense vs fused SwiGLU, routing, pinning excludes routed experts).
+- `src/exl3/generate.rs`, `src/main.rs`, `src/exl3/mod.rs`: `generate` and `chat` dispatch EXL3 Qwen4 directories (raw prompt vs Qwen4 template, `--gpu`/first `--device`, streaming, sampling flags, EOS/`n`/`--ctx`, thinking budget for chat, history prefix reuse, per-token cancellation with model reset + exit 0, text-only rejection of `--image`/`--video`). 6 generate tests on synthetic CPU checkpoints.
+- Docs: `docs/QUANTIZATION.md`, `docs/exl3-qwen4-impl.md`, `docs/USAGE.md`, `README.md`, `docs/README.md`, `docs/SERVER.md`, `docs/HOSTING.md` reconciled (KVarN API names, abort `finish` values, prefill stream behavior, Compose port binding, `/slots` for customer keys, EXL3 CLI/placement status). Out-of-scope critical findings are in `docs/CRITICAL_FINDINGS.md`.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -84,20 +93,23 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
   - stream `reasoning_effort:high`, `thinking_budget:1`, `max_tokens:4`: `reasoning_content:"The"`, forced bare `</think>`, `content:"Hi!"`, `finish_reason:"length"`.
   - client disconnect during prefill: abort at token boundary, `finish=cancelled`, KVarN reset.
 - Ring-codec + `rs-bench` pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev embedding::` -> 5 passed, 1 ignored; ignored `real_checkpoint_embedding_and_ngram_lookup` passed against full local Qwen4 (rms values above); `cargo test --bin rustingstrata --profile dev bench_tests` -> 9 passed; `dockerignore_tests` -> 2 passed; `target/debug/rs-bench --help` and greedy `--temp 0.5` rejection verified.
+- 2026-12-31 pass: `cargo check --all-targets` exit 0 (no warnings); `cargo test --lib --profile dev exl3::` -> 76 passed, 1 ignored (includes `cuda::exl3` 12, backend 6, qwen4 12, generate 6); `cargo test --bin rustingstrata --profile dev` -> 111 passed; `cargo build --release` exit 0.
+- Real-checkpoint CPU smoke (release binary, local `Qwen4-35B-A3B-exl3-3.17bpw`, no GPU on this host): `generate --prompt "Hi" -n 1 --temp 0` exited 0 in 59.8 s with 5.99 GB peak RSS, printed `prompt 1 tok 0.03 tok/s` and generated one token (`,`). A longer run (`--prompt "The capital of France is" -n 2`) timed out at 240 s (6.3 GB peak RSS), consistent with ~30-50 s per CPU token. CUDA serving, parity and speed numbers must be re-measured on an NVIDIA GPU.
 
 ## Remaining tasks (in order)
 
-1. **Full EXL3 and KVarN implementation** (next task):
-   - Add GPU-resident expert placement/cache with CPU offload for EXL3 Qwen4 MoE (similar to the GGUF expert
-     cache) instead of the current 1 GiB LRU upload cache; keep hot dense modules resident too.
-   - Move attention/GDN/PLE/norm/MoE routing and KVarN tile quantize/dequantize/attention onto CUDA, add CUDA
-     ring-codec decode for token embeddings and n-grams, and avoid per-call host↔device round-trips.
-   - Wire `generate`/`chat` CLI dispatch for EXL3 directories alongside `serve`; run CUDA/CPU numeric parity and
-     real-checkpoint `bench`/`kl` validation; add hardware results to docs.
+1. **Full EXL3 and KVarN implementation** (in progress; done this pass: dense checkpoint-precision CUDA path, fused
+   expert SwiGLU, pinned hot modules + auto device budget + stats, `generate`/`chat` dispatch):
+   - Move attention/GDN/PLE/norm/MoE routing math, KVarN tile quantize/dequantize/attention and ring-codec
+     token-embedding/ngram decode onto CUDA; remove per-linear host<->device activation copies.
+   - Add a cross-layer persistent expert placement policy/prefetch (pinned hot modules + LRU is the current state;
+     routed experts are still pure LRU within the remaining budget).
+   - Run CUDA/CPU numeric parity, real-checkpoint `generate`/`chat` and `exl3` `bench`/`kl` support, and add
+     hardware results to docs.
 2. **Make KVarN part of the normal `--kv` args**:
    - Integrate `TilePool` and multi-bit KVarN specs into the GGUF `gpu_model` KV allocation and attention path.
    - Expose KVarN specs through `--kv` (including `--k`/`--v`, presets and router files), with validation,
      capacity/workspace accounting, and clear errors/fallback for unsupported combinations.
-3. **Clean up and fix all documentation** (last task):
+3. **Clean up and fix all documentation** (last task; partially done in this pass via the reconciliation list):
    - Audit every doc against the implemented CLI/flags/runtime, remove stale or contradictory claims, and align
      README/status/roadmap/usage/server/quantization docs.

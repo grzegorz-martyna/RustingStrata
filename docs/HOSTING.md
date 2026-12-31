@@ -47,7 +47,7 @@ their key. The request fields are in [USAGE.md](USAGE.md). A streamed reply repo
 | Key | Set with | Reaches |
 |---|---|---|
 | Admin | `--api-key`, or `STRATA_API_KEY` to keep it out of the process list | every route |
-| Customer | `--api-keys FILE` | `POST /v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/detokenize` and `GET /v1/models` |
+| Customer | `--api-keys FILE` | `POST /v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/tokenize`, `/detokenize`, `GET /v1/models` and `GET /slots` (own slots only) |
 
 - Other routes answer a customer key with `403`, for example `/api/stats`, `/metrics`, `/api/load` and
   `/api/download`.
@@ -169,8 +169,9 @@ RustingStrata speaks plain HTTP. Bind it to `127.0.0.1` and put a reverse proxy 
 accepts any `Host` header.
 
 - Turn off response buffering, so streamed replies arrive as they are written.
-- The read timeout must cover the wait in the queue, the longest prefill and the longest reply. Nothing is sent, not
-  even the headers of a stream, until the prompt is prefilled.
+- The read timeout must cover the wait in the queue, the longest prefill and the longest reply. A streamed reply gets
+  its SSE head before prefill and sends keep-alives/`prompt_progress` chunks while the prompt is read; a non-streamed
+  reply is sent only after the whole reply is generated.
 - If you cannot raise the timeout (Cloudflare gives up after 100 s without a response), use a `--ctx` small enough
   that the longest prompt prefills in time, or a direct route.
 
@@ -278,7 +279,8 @@ journalctl -u strata -f
 - On `SIGTERM`/`SIGINT` (`systemctl stop`/`restart`, Docker stop), the shared cancellation token makes new requests
   and `/health` return `503` with `Retry-After: 5`; active prefills stop at the next chunk boundary, decode stops at
   the next token boundary, and queued requests are cancelled. Shared KV prefixes stay, unshared tiles are recycled.
-  Each abort is disclosed in the log and stream/response metadata (`finish: "abort"`, `"abort"` object). See
+  Each abort is disclosed in the log and stream/response metadata (`"abort"` object; usage `finish` is `"abort"`
+  for the main GGUF engine and `"cancelled"` for `Own` handlers such as EXL3 Qwen4). See
   [SERVER.md](SERVER.md). `TimeoutStopSec` must exceed one chunk/cleanup; afterwards systemd sends `SIGKILL`.
 - Behind a load balancer, restarting one server at a time drops in-flight chunks/tokens explicitly instead of hiding them.
 - On Windows there is no systemd drain; Ctrl+C uses the same cancellation token.
@@ -308,8 +310,10 @@ docker run --rm --gpus all -v /srv/models:/models -v /srv/strata-cache:/cache ru
 - `/cache` keeps the calibration, the compiled CUDA kernels and the expert placement. Without that mount every new
   container compiles the kernels again and runs uncalibrated. Only the `not calibrated on this machine` line says so.
 - The image sets `XDG_CACHE_HOME=/cache`. In an image of your own, set it to a mounted path too.
-- The port is published on the loopback address only. For a LAN name, add `-e STRATA_ALLOWED_HOSTS=that-name`. Set
-  `-e STRATA_API_KEY=...` before the port faces a network.
+- The `docker run` example publishes the port on the loopback address only (`-p 127.0.0.1:8080:8080`).
+  `docker-compose.yml` publishes `"8080:8080"` on every host interface; change it to `"127.0.0.1:8080:8080"` for
+  loopback-only. For a LAN name, add `-e STRATA_ALLOWED_HOSTS=that-name`. Set `-e STRATA_API_KEY=...` before the
+  port faces a network.
 - For a Vulkan card (AMD, Intel), pass `--device /dev/dri` in place of `--gpus all` and add `--backend vulkan` to the
   command. This path has not been run on an AMD or Intel card yet.
 
@@ -361,7 +365,8 @@ With `--usage-log FILE`, every chat request that reaches the model adds one JSON
   Many providers bill it at a lower price.
 - `prefill_ms`: from when the model takes the request until its prompt is read, without the wait in the queue or for
   a slot. `decode_ms`: the reply after that.
-- `finish`: `stop`, `length` (hit `max_tokens` or the context), `tool_calls`, `cut` or `error`.
+- `finish`: `stop`, `length` (hit `max_tokens` or the context), `tool_calls`, `cut`, `error`, `abort` (main GGUF
+  engine cancelled) or `cancelled` (`Own` handlers such as EXL3 Qwen4 cancelled).
 - `cut`: the client left after its prefill started. All its prompt tokens are logged, and `completion_tokens` counts
   the tokens decoded so far. A stream has sent nearly all of them, a reply without `stream` none.
 - `error`: the request failed on the server. It got a `500` or a stream that stopped.

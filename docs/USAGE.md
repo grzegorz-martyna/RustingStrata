@@ -9,9 +9,9 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 |---|---|
 | (none) | Starts the server on http://127.0.0.1:8080 and opens the chat page. |
 | `interface` | Asks for the model, the mode and the main settings, then runs the command they make. |
-| `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). |
-| `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. |
-| `serve` | Chat page and API server. See [Server API](#server-api). |
+| `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
+| `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
+| `serve` | Chat page and API server for GGUF models and EXL3 Qwen4 checkpoint directories. See [Server API](#server-api). |
 | `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. Short flags: `-m/-p/-n/-r`; also available as the `rs-bench` binary alias. |
 | `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. |
 | `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`; `--ref-logits` is a `--ref` alias. |
@@ -23,6 +23,26 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 
 A failed command prints one `error: ...` line and exits with status 1. Colours go only to a terminal. `NO_COLOR=1`
 turns them off.
+
+### EXL3 Qwen4 checkpoints
+
+EXL3 Qwen4 checkpoint directories (config plus `.safetensors`) work with `serve`, `generate` and `chat`:
+
+```bash
+rustingstrata generate --model /models/Qwen4-EXL3 --prompt "The capital of France is" -n 32 --gpu --temp 0.7 --top-p 0.9 --seed 42
+printf 'Explain KVarN in two sentences.\n' | rustingstrata generate --model /models/Qwen4-EXL3 --prompt - -n 64
+rustingstrata chat --model /models/Qwen4-EXL3 --gpu --system "You are concise." -n 512 --think false
+rustingstrata serve --model /models/Qwen4-EXL3 --gpu --ctx 8192
+```
+
+`--gpu` selects the CUDA EXL3 backend on the first `--device`; without it the CPU backend runs. `generate` uses a raw
+prompt (no chat template), the sampling flags (`--temp`, `--top-k`, `--top-p`, `--min-p`, penalties, DRY, `--seed`),
+streams decoded text and prints a prefill/decode timing line. `chat` uses the Qwen4 chat template with `--system`,
+`--think`, `--preserve-thinking`, `--reasoning-effort`, `--thinking-budget` and the sampling flags. `--ctx` caps the
+prompt plus reply; otherwise the checkpoint's trained context is used. The EXL3 runtime is text-only, so `--image` and
+`--video` are rejected with an error. GGUF-engine flags such as `--kv`, `--backend`, `--mmproj`, `--mtp`,
+`--draft-model`, `--lora` and `--ple`, and the `calibrate` command, do not apply to EXL3 directories. Ctrl-C/SIGTERM
+stops at a token boundary, resets the model and exits cleanly with status 0.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
@@ -530,7 +550,7 @@ rename, so parallel processes cannot read a partial cubin.
 
 ## Server API
 
-Cancelled requests return `"type": "cancelled"` with an `"abort"` object (`boundary`, `reason`, `message`) in non-stream JSON and as the final stream error event; usage log `finish` is `"abort"`. See [SERVER.md](SERVER.md).
+Cancelled requests return `"type": "cancelled"` with an `"abort"` object (`boundary`, `reason`, `message`) in non-stream JSON and as the final stream error event; usage log `finish` is `"abort"` for the main GGUF engine and `"cancelled"` for `Own` handlers (EXL3 Qwen4, Gemma 4, etc.). See [SERVER.md](SERVER.md).
 
 
 ```bash

@@ -19,7 +19,7 @@ abort: stopped at a chunk boundary (signal)
 
 | Surface | Abort metadata |
 |---|---|
-| Server log | Disclosure line above; usage `finish` = `"abort"` |
+| Server log | Disclosure line above; usage `finish` = `"abort"` (main GGUF engine) or `"cancelled"` (`Own` handlers such as EXL3 Qwen4) |
 | Non-stream JSON | HTTP `503` for signal or `500` for client cancellation; `"type": "cancelled"`; `"abort": {"boundary": "token|chunk", "reason": "signal|client disconnect", "message": "..."}` at top level and under `error` |
 | OpenAI SSE stream | Final `data: {"error": {"type": "cancelled", ...}, "abort": {...}}` |
 | Anthropic SSE stream | Final `{"type": "error", "error": {"type": "cancelled", ...}, "abort": {...}}` |
@@ -29,7 +29,7 @@ A client that disconnected gets no response bytes (socket closed); the server st
 ## Process exit
 
 - Model loop saves the expert profile and exits cleanly once requests drain.
-- Fallback monitor exits `0` shortly after shutdown when no connections remain, or after waiting on active connections; this bounds stuck cleanup.
+- Fallback monitor exits `0` after shutdown once two consecutive checks see no open connections. It cannot force-exit while a request connection stays open: with `--max-waiting` unlimited (the default) or a client that never closes, it keeps logging and retrying every 5 s; Docker's `stop_grace_period`/SIGKILL or systemd `TimeoutStopSec` bounds that case.
 - Docker image uses exec-form `ENTRYPOINT ["rustingstrata"]` and `STOPSIGNAL SIGTERM`, so signals reach the binary directly (no shell wrapper).
 - `docker-compose.yml` sets `stop_grace_period: 30s`. Raise it for very large `--chunk` values; the default Docker 10 s may hard-kill during cleanup.
 - systemd: `KillSignal=SIGTERM` (default); set `TimeoutStopSec` above the longest cleanup/chunk.
