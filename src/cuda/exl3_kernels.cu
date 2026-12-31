@@ -231,3 +231,62 @@ extern "C" __global__ void exl3_hadamard_out(const float* y_rot, const float* sv
     if (bias) o = __fadd_rn(o, bias[col]);
     out[(u64)row * (u64)n + (u64)col] = o;
 }
+
+// SwiGLU activation: out[i] = silu(g[i]) * u[i].
+extern "C" __global__ void exl3_swiglu(const float* g, const float* u, float* out, int n) {
+    int i = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+    if (i >= n) return;
+    float a = g[i];
+    float s = a / (1.0f + expf(-a));
+    out[i] = s * u[i];
+}
+
+// Load one dense weight element in its checkpoint precision: 0 = F32, 1 = F16, 2 = BF16.
+__device__ __forceinline__ float exl3_dense_load(const void* w, u64 i, int dtype) {
+    if (dtype == 0) return ((const float*)w)[i];
+    u16 b = ((const u16*)w)[i];
+    if (dtype == 1) return h2f(b);
+    return __uint_as_float((u32)b << 16);
+}
+
+// Dense row-major [n, k] GEMV: y[out] = sum_i x[i] * W[out, i]; 16 outputs per 256-thread block.
+extern "C" __global__ void exl3_dense_gemv(const void* w, const float* x, float* y, int k, int n, int dtype) {
+    int ob = (int)blockIdx.x * 16;
+    int tid = (int)threadIdx.x;
+    int oi = tid >> 4;
+    int lane = tid & 15;
+    int out = ob + oi;
+    if (out >= n) return;
+    u64 base = (u64)out * (u64)k;
+    float acc = 0.0f;
+    for (int i = lane; i < k; i += 16) {
+        acc += x[i] * exl3_dense_load(w, base + (u64)i, dtype);
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    if (lane == 0) y[out] = acc;
+}
+
+// Dense row-major [n, k] GEMM: y[row, out] = sum_i x[row, i] * W[out, i]; one block per (16 outputs, row).
+extern "C" __global__ void exl3_dense_gemm(const void* w, const float* x, float* y, int m, int k, int n, int dtype) {
+    int ob = (int)blockIdx.x * 16;
+    int row = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    int oi = tid >> 4;
+    int lane = tid & 15;
+    int out = ob + oi;
+    if (row >= m || out >= n) return;
+    u64 base = (u64)out * (u64)k;
+    const float* xr = x + (u64)row * (u64)k;
+    float acc = 0.0f;
+    for (int i = lane; i < k; i += 16) {
+        acc += xr[i] * exl3_dense_load(w, base + (u64)i, dtype);
+    }
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 1);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 2);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 4);
+    acc += __shfl_xor_sync(0xFFFFFFFFu, acc, 8);
+    if (lane == 0) y[(u64)row * (u64)n + (u64)out] = acc;
+}

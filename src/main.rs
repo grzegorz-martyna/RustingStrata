@@ -3112,6 +3112,13 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             println!("{}", serde_json::json!({"argmax": argmax, "top5": top5}));
         }
         Cmd::Generate { model, prompt, n, image, video, mut engine } => {
+            if rusting_strata::serve::is_exl3_dir(&model) {
+                rusting_strata::exl3::generate::ensure_text_only(&image, video.as_deref())?;
+                let cancel = rusting_strata::cancel::CancellationToken::shutdown();
+                return rusting_strata::exl3::generate::generate(
+                    &model, &prompt, n, engine.gpu, engine.device.first().copied().unwrap_or(0), engine.sampler(), &cancel,
+                );
+            }
             anyhow::ensure!(engine.rpc.is_empty() || (image.is_empty() && video.is_none()), "images do not work with --rpc");
             let (interval, pretty, graph) = engine.status_options()?;
             term::live(false, interval, pretty, graph);
@@ -3716,6 +3723,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             std::process::exit(cmd.status()?.code().unwrap_or(1));
         }
         Cmd::Chat { model, system, n, image, video, mut engine } => {
+            if rusting_strata::serve::is_exl3_dir(&model) {
+                rusting_strata::exl3::generate::ensure_text_only(&image, video.as_deref())?;
+                let cancel = rusting_strata::cancel::CancellationToken::shutdown();
+                return rusting_strata::exl3::generate::chat(
+                    &model, system.as_deref(), n, engine.gpu, engine.device.first().copied().unwrap_or(0),
+                    engine.sampler(), engine.think_default, engine.preserve_thinking, engine.thinking_budget,
+                    engine.reasoning_effort.as_deref(), &cancel,
+                );
+            }
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let think = engine.think_default;
             let (interval, pretty, graph) = engine.status_options()?;

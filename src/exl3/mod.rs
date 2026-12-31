@@ -12,6 +12,7 @@ pub mod cli;
 pub mod codebook;
 pub mod embedding;
 pub mod format;
+pub mod generate;
 pub mod qwen4;
 pub mod runtime;
 pub mod safetensors;

@@ -15,6 +15,7 @@ use crate::exl3::format::{KRate, RaggedExperts};
 use crate::exl3::runtime::Exl3Linear;
 use crate::exl3::trellis::{forward_cpu, TrellisView};
 use anyhow::{bail, Result};
+use half::f16;
 
 /// Validation and dispatch metadata for one EXL3 linear/expert call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +186,178 @@ pub fn expert_trellis<'a>(linear: &'a Exl3Linear, plan: &KernelPlan) -> Result<T
     TrellisView::new(&[plan.tiles_k, plan.tiles_n, plan.words_per_tile], &linear.trellis()[start..end])
 }
 
+
+/// Dense linear weight storage in its checkpoint precision, row-major `[n, k]` (HF orientation).
+#[derive(Clone, Debug)]
+pub enum DenseWeight {
+    F32(Vec<f32>),
+    /// Raw little-endian IEEE half bit patterns.
+    F16(Vec<u16>),
+    /// Raw bfloat16 bit patterns.
+    BF16(Vec<u16>),
+}
+
+impl DenseWeight {
+    /// Load a dense weight from a safetensors tensor, keeping F16/BF16 in their checkpoint bit patterns
+    /// (raw little-endian `u16` words) and F32 as-is; F64 is converted to F32.
+    pub fn from_store(store: &crate::exl3::safetensors::TensorStore, name: &str) -> Result<Self> {
+        let info = store.info(name).ok_or_else(|| anyhow::anyhow!("missing tensor {name}"))?;
+        let bytes = store.bytes(name)?;
+        Self::from_le_bytes(name, &info.dtype, info.numel(), bytes)
+    }
+
+    /// Decode a little-endian dense tensor payload of `numel` elements into its native storage.
+    pub fn from_le_bytes(
+        name: &str,
+        dtype: &crate::exl3::safetensors::Dtype,
+        numel: usize,
+        bytes: &[u8],
+    ) -> Result<Self> {
+        use crate::exl3::safetensors::Dtype;
+        let want = numel.checked_mul(dtype.elem_bytes()?)
+            .ok_or_else(|| anyhow::anyhow!("{name}: dense tensor byte size overflow"))?;
+        if bytes.len() != want {
+            bail!("{name}: dense tensor has {} bytes, expected {want} for {numel} elements of {dtype:?}", bytes.len());
+        }
+        let words = |bytes: &[u8]| -> Vec<u16> {
+            bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        };
+        Ok(match dtype {
+            Dtype::F32 => Self::F32(
+                bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
+            ),
+            Dtype::F16 => Self::F16(words(bytes)),
+            Dtype::BF16 => Self::BF16(words(bytes)),
+            Dtype::F64 => Self::F32(
+                bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
+            ),
+            other => bail!("{name}: expected F16/BF16/F32/F64 dense weight, got {other:?}"),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len(),
+            Self::F16(v) | Self::BF16(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// Element dtype code shared with the CUDA dense kernels: `0 = F32`, `1 = F16`, `2 = BF16`.
+    pub fn dtype_code(&self) -> u8 {
+        match self {
+            Self::F32(_) => 0,
+            Self::F16(_) => 1,
+            Self::BF16(_) => 2,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::F32(v) => v.len() * 4,
+            Self::F16(v) | Self::BF16(v) => v.len() * 2,
+        }
+    }
+
+    /// Little-endian byte payload as uploaded to the device (F32 words or raw F16/BF16 bit patterns).
+    pub fn to_le_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::F32(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            Self::F16(v) | Self::BF16(v) => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        }
+    }
+
+    /// Materialize as f32 (CPU fallback / reference).
+    pub fn to_f32(&self) -> Vec<f32> {
+        match self {
+            Self::F32(v) => v.clone(),
+            Self::F16(v) => v.iter().map(|&b| f16::from_bits(b).to_f32()).collect(),
+            Self::BF16(v) => v.iter().map(|&b| f32::from_bits((b as u32) << 16)).collect(),
+        }
+    }
+
+    /// Row-major `[n, k]` dot-product forward on the CPU.
+    pub fn forward_cpu(&self, key: &str, k: usize, n: usize, x: &[f32], m: usize) -> Result<Vec<f32>> {
+        if k == 0 || n == 0 {
+            bail!("{key}: zero dense dimension k={k} n={n}");
+        }
+        if self.len() != k.checked_mul(n).ok_or_else(|| anyhow::anyhow!("{key}: dense size overflow"))? {
+            bail!("{key}: dense weight has {} values, expected {n}x{k}", self.len());
+        }
+        if x.len() != m.checked_mul(k).ok_or_else(|| anyhow::anyhow!("{key}: x shape overflow"))? {
+            bail!("{key}: x has {} values, expected {m}x{k}", x.len());
+        }
+        let mut y = vec![0f32; m * n];
+        match self {
+            Self::F32(w) => {
+                for r in 0..m {
+                    let xr = &x[r * k..(r + 1) * k];
+                    let yr = &mut y[r * n..(r + 1) * n];
+                    for j in 0..n {
+                        let wr = &w[j * k..(j + 1) * k];
+                        let mut s = 0f32;
+                        for i in 0..k {
+                            s += xr[i] * wr[i];
+                        }
+                        yr[j] = s;
+                    }
+                }
+            }
+            Self::F16(w) => {
+                for r in 0..m {
+                    let xr = &x[r * k..(r + 1) * k];
+                    let yr = &mut y[r * n..(r + 1) * n];
+                    for j in 0..n {
+                        let wr = &w[j * k..(j + 1) * k];
+                        let mut s = 0f32;
+                        for i in 0..k {
+                            s += xr[i] * f16::from_bits(wr[i]).to_f32();
+                        }
+                        yr[j] = s;
+                    }
+                }
+            }
+            Self::BF16(w) => {
+                for r in 0..m {
+                    let xr = &x[r * k..(r + 1) * k];
+                    let yr = &mut y[r * n..(r + 1) * n];
+                    for j in 0..n {
+                        let wr = &w[j * k..(j + 1) * k];
+                        let mut s = 0f32;
+                        for i in 0..k {
+                            s += xr[i] * f32::from_bits((wr[i] as u32) << 16);
+                        }
+                        yr[j] = s;
+                    }
+                }
+            }
+        }
+        Ok(y)
+    }
+}
+
+/// Runtime statistics for a backend's device weight cache (CUDA; `None` for the CPU reference).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendStats {
+    /// Bytes of EXL3 and dense weights resident on the device (pinned + LRU).
+    pub resident_bytes: usize,
+    /// Total device byte budget for the weight cache.
+    pub budget_bytes: usize,
+    /// Bytes of pinned/resident weights that are never evicted.
+    pub pinned_bytes: usize,
+    /// Number of cached EXL3 modules/experts (excluding dense weights).
+    pub cached_modules: usize,
+    /// Number of cached dense linear weights.
+    pub cached_dense: usize,
+    pub hits: u64,
+    pub misses: u64,
+    /// Total bytes uploaded to the device for weights.
+    pub upload_bytes: u64,
+    /// Number of cache entries evicted to make room.
+    pub evictions: u64,
+}
+
 /// Compute backend seam: the CPU implementation is the bit-exact reference; CUDA implements the same trait.
 pub trait Exl3Backend {
     /// `"cpu"` or `"cuda"`.
@@ -199,6 +372,36 @@ pub trait Exl3Backend {
         x: &[f32],
         m: usize,
     ) -> Result<Vec<f32>>;
+
+    /// Dense `[n, k]` linear forward (`y[m, n] = x[m, k] * W^T`). The CPU reference uses the checkpoint dtype
+    /// directly; CUDA uploads and caches the dense weight on the device.
+    fn forward_dense(&self, key: &str, k: usize, n: usize, w: &DenseWeight, x: &[f32], m: usize) -> Result<Vec<f32>> {
+        w.forward_cpu(key, k, n, x, m)
+    }
+
+    /// Fused MoE expert SwiGLU: `down(silu(gate(x)) * up(x))`. The CPU reference runs the three linears; CUDA
+    /// keeps the intermediate activations on the device and does one host upload/download.
+    fn forward_swiglu(&self, gate: &Exl3Linear, up: &Exl3Linear, down: &Exl3Linear, x: &[f32]) -> Result<Vec<f32>> {
+        let g = self.forward(gate, None, 0, x, 1)?;
+        let u = self.forward(up, None, 0, x, 1)?;
+        if g.len() != u.len() {
+            bail!("{}: fused SwiGLU gate/up outputs {} / {} differ", gate.key, g.len(), u.len());
+        }
+        let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| {
+            let s = a / (1.0 + (-a).exp());
+            s * b
+        }).collect();
+        self.forward(down, None, 0, &act, 1)
+    }
+
+    /// Keep one EXL3 module resident on the device (never evicted by the expert LRU). No-op on CPU.
+    fn pin_linear(&self, _linear: &Exl3Linear) -> Result<()> { Ok(()) }
+
+    /// Keep one dense linear weight resident on the device. No-op on CPU.
+    fn pin_dense(&self, _key: &str, _k: usize, _n: usize, _w: &DenseWeight) -> Result<()> { Ok(()) }
+
+    /// Device weight cache statistics, when the backend has one.
+    fn stats(&self) -> Option<BackendStats> { None }
 }
 
 /// CPU reference dispatch; honours the ragged table by slicing the selected expert's payload (no padding).
@@ -428,5 +631,114 @@ mod tests {
         assert_eq!(resolve_backend(Exl3BackendKind::Auto, None).unwrap().name(), "cpu");
         let err = resolve_backend(Exl3BackendKind::Cuda, None).err().unwrap().to_string();
         assert!(err.contains("CUDA unavailable"), "{err}");
+    }
+
+    fn dense_case() -> (usize, usize, Vec<f32>, Vec<f32>) {
+        // Values exactly representable in F16 and BF16 so every storage dtype must produce identical f32 math.
+        let k = 4;
+        let n = 3;
+        let w = vec![
+            0.5, -1.25, 2.0, 0.75,
+            -0.5, 1.5, 0.25, -2.0,
+            1.0, 0.0, -0.5, 1.25,
+        ];
+        let x = vec![1.0, 2.0, -1.0, 0.5, 0.5, -1.0, 1.5, 2.0];
+        (k, n, w, x)
+    }
+
+    fn f16_bits(vals: &[f32]) -> Vec<u16> {
+        vals.iter().map(|&v| half::f16::from_f32(v).to_bits()).collect()
+    }
+
+    fn bf16_bits(vals: &[f32]) -> Vec<u16> {
+        vals.iter().map(|&v| (v.to_bits() >> 16) as u16).collect()
+    }
+
+    #[test]
+    fn dense_weight_forward_cpu_is_bit_exact_across_storage_dtypes() {
+        let (k, n, w, x) = dense_case();
+        let want = DenseWeight::F32(w.clone()).forward_cpu("w", k, n, &x, 2).unwrap();
+        assert_eq!(want.len(), 2 * n);
+        for weight in [DenseWeight::F16(f16_bits(&w)), DenseWeight::BF16(bf16_bits(&w))] {
+            let got = weight.forward_cpu("w", k, n, &x, 2).unwrap();
+            assert_eq!(got, want, "dtype code {}", weight.dtype_code());
+            assert_eq!(weight.bytes(), w.len() * 2);
+            assert_eq!(weight.to_f32(), w);
+        }
+        let f32w = DenseWeight::F32(w.clone());
+        assert_eq!(f32w.dtype_code(), 0);
+        assert_eq!(f32w.bytes(), w.len() * 4);
+        assert_eq!(DenseWeight::F16(vec![]).is_empty(), true);
+        // Shape errors name the key and the expected size.
+        let err = f32w.forward_cpu("bad", k, n + 1, &x, 2).unwrap_err().to_string();
+        assert!(err.contains("bad") && err.contains("expected"), "{err}");
+        let err = f32w.forward_cpu("badx", k, n, &x[..4], 2).unwrap_err().to_string();
+        assert!(err.contains("badx") && err.contains("expected 2x4"), "{err}");
+        let err = DenseWeight::F16(vec![0; 4]).forward_cpu("zero", 0, 3, &[], 1).unwrap_err().to_string();
+        assert!(err.contains("zero dense dimension"), "{err}");
+    }
+
+    #[test]
+    fn dense_weight_from_le_bytes_keeps_native_precision_and_validates() {
+        use crate::exl3::safetensors::Dtype;
+        let vals = [1.5f32, -2.0, 0.25, 4.0];
+        let f32_bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got = DenseWeight::from_le_bytes("w", &Dtype::F32, vals.len(), &f32_bytes).unwrap();
+        assert!(matches!(got, DenseWeight::F32(_)));
+        assert_eq!(got.to_f32(), vals);
+        let f16_bytes: Vec<u8> = f16_bits(&vals).iter().flat_map(|b| b.to_le_bytes()).collect();
+        let got = DenseWeight::from_le_bytes("w", &Dtype::F16, vals.len(), &f16_bytes).unwrap();
+        assert!(matches!(got, DenseWeight::F16(_)));
+        assert_eq!(got.to_f32(), vals);
+        assert_eq!(got.to_le_bytes(), f16_bytes, "F16 upload bytes keep the original bit patterns");
+        let bf16_bytes: Vec<u8> = bf16_bits(&vals).iter().flat_map(|b| b.to_le_bytes()).collect();
+        let got = DenseWeight::from_le_bytes("w", &Dtype::BF16, vals.len(), &bf16_bytes).unwrap();
+        assert!(matches!(got, DenseWeight::BF16(_)));
+        assert_eq!(got.to_f32(), vals);
+        let f64_bytes: Vec<u8> = vals.iter().flat_map(|v| (*v as f64).to_le_bytes()).collect();
+        let got = DenseWeight::from_le_bytes("w", &Dtype::F64, vals.len(), &f64_bytes).unwrap();
+        assert_eq!(got.to_f32(), vals);
+        let err = DenseWeight::from_le_bytes("short", &Dtype::F16, vals.len(), &f16_bytes[..4]).unwrap_err().to_string();
+        assert!(err.contains("short") && err.contains("expected"), "{err}");
+        let err = DenseWeight::from_le_bytes("int", &Dtype::I16, vals.len(), &f16_bytes).unwrap_err().to_string();
+        assert!(err.contains("int") && err.contains("expected F16/BF16/F32/F64"), "{err}");
+    }
+
+    #[test]
+    fn cpu_backend_defaults_cover_dense_and_fused_swiglu() {
+        let (k, n, w, x) = dense_case();
+        let weight = DenseWeight::F16(f16_bits(&w));
+        let backend = CpuExl3Backend;
+        let got = backend.forward_dense("dense", k, n, &weight, &x, 2).unwrap();
+        assert_eq!(got, weight.forward_cpu("dense", k, n, &x, 2).unwrap());
+        assert_eq!(backend.stats(), None);
+        backend.pin_dense("dense", k, n, &weight).unwrap();
+
+        let rate = KRate::new(4, false).unwrap();
+        let cb = Codebook::Inst3;
+        let payload = packed_tiles(rate, 64, 0x51ed);
+        let gate = linear("gate", rate, cb, 8, 8, payload.clone());
+        let up = linear("up", rate, cb, 8, 8, payload.clone());
+        let down = linear("down", rate, cb, 8, 8, payload);
+        backend.pin_linear(&gate).unwrap();
+        let mut state = 0x1234_u64;
+        let act_in: Vec<f32> = (0..128).map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+        }).collect();
+        let got = backend.forward_swiglu(&gate, &up, &down, &act_in).unwrap();
+        let g = backend.forward(&gate, None, 0, &act_in, 1).unwrap();
+        let u = backend.forward(&up, None, 0, &act_in, 1).unwrap();
+        let act: Vec<f32> = g.iter().zip(u.iter())
+            .map(|(&a, &b)| a / (1.0 + (-a).exp()) * b)
+            .collect();
+        let want = backend.forward(&down, None, 0, &act, 1).unwrap();
+        assert_eq!(got.len(), 128);
+        assert!(got.iter().zip(want.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+
+        // A gate/up width mismatch is reported instead of producing a truncated activation.
+        let wide_up = linear("wide_up", rate, cb, 8, 16, packed_tiles(rate, 128, 0x77));
+        let err = backend.forward_swiglu(&gate, &wide_up, &down, &act_in).unwrap_err().to_string();
+        assert!(err.contains("fused SwiGLU gate/up outputs 128 / 256 differ"), "{err}");
     }
 }

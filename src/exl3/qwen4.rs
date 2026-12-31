@@ -3,7 +3,7 @@
 //! trellis weights, and KVarN-backed full-attention KV cache with cancellation.
 
 use crate::cancel::{Boundary, CancellationToken};
-use crate::exl3::backend::{CpuExl3Backend, Exl3Backend, Exl3BackendKind};
+use crate::exl3::backend::{BackendStats, CpuExl3Backend, DenseWeight, Exl3Backend, Exl3BackendKind};
 use crate::exl3::embedding::NgramEmbeddingTable;
 use crate::exl3::runtime::{
     Exl3Linear, Exl3Model, TokenEmbedding, inspect_token_embedding,
@@ -348,8 +348,8 @@ fn round_f16(v: f32) -> f32 {
 
 pub enum LinearW {
     Exl3(Exl3Linear),
-    /// Row-major `[n, k]` (HF dense weight orientation).
-    Dense { k: usize, n: usize, w: Vec<f32> },
+    /// Row-major `[n, k]` (HF dense weight orientation), kept in checkpoint precision.
+    Dense { key: String, k: usize, n: usize, w: DenseWeight },
 }
 
 impl LinearW {
@@ -365,11 +365,15 @@ impl LinearW {
             bail!("{wname}: expected a 2-D dense weight, got shape {:?}", info.shape);
         }
         let (n, k) = (info.shape[0], info.shape[1]);
-        let w = load_dense_f32(store, &wname)?;
-        if w.len() != n * k {
+        let w = DenseWeight::from_store(store, &wname)
+            .with_context(|| format!("loading dense linear {key}"))?;
+        let want = n
+            .checked_mul(k)
+            .ok_or_else(|| anyhow!("{wname}: dense shape {n}x{k} overflows"))?;
+        if w.len() != want {
             bail!("{wname}: {} values for shape {:?}", w.len(), info.shape);
         }
-        Ok(LinearW::Dense { k, n, w })
+        Ok(LinearW::Dense { key: key.to_string(), k, n, w })
     }
 
     fn dims(&self) -> (usize, usize) {
@@ -382,23 +386,34 @@ impl LinearW {
     fn forward(&self, backend: &dyn Exl3Backend, x: &[f32], m: usize) -> Result<Vec<f32>> {
         match self {
             LinearW::Exl3(l) => backend.forward(l, None, 0, x, m),
-            LinearW::Dense { k, n, w } => {
-                anyhow::ensure!(x.len() == m * k, "dense linear: x has {} values, expected {m}x{k}", x.len());
-                let mut y = vec![0f32; m * n];
-                for r in 0..m {
-                    let xr = &x[r * k..(r + 1) * k];
-                    let yr = &mut y[r * n..(r + 1) * n];
-                    for j in 0..*n {
-                        let wr = &w[j * k..(j + 1) * k];
-                        let mut s = 0f32;
-                        for i in 0..*k {
-                            s += xr[i] * wr[i];
-                        }
-                        yr[j] = s;
-                    }
-                }
-                Ok(y)
+            LinearW::Dense { key, k, n, w } => {
+                anyhow::ensure!(
+                    x.len() == m * k,
+                    "dense linear {key}: x has {} values, expected {m}x{k}",
+                    x.len()
+                );
+                backend.forward_dense(key, *k, *n, w, x, m)
             }
+        }
+    }
+
+    /// Host bytes of a dense weight (`0` for EXL3 trellis modules).
+    fn dense_bytes(&self) -> usize {
+        match self {
+            LinearW::Exl3(_) => 0,
+            LinearW::Dense { w, .. } => w.bytes(),
+        }
+    }
+
+    /// Keep this module resident on the device backend. No-op on CPU.
+    fn pin(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        match self {
+            LinearW::Exl3(l) => backend
+                .pin_linear(l)
+                .with_context(|| format!("pinning EXL3 module {}", l.key)),
+            LinearW::Dense { key, k, n, w } => backend
+                .pin_dense(key, *k, *n, w)
+                .with_context(|| format!("pinning dense module {key}")),
         }
     }
 }
@@ -500,6 +515,21 @@ impl GatedResidual {
                 streams[s * d + j] += p * y[j];
             }
         }
+    }
+
+    fn dense_bytes(&self) -> usize {
+        self.down.dense_bytes()
+            + self.up.dense_bytes()
+            + self.inject.as_ref().map_or(0, |w| w.dense_bytes())
+    }
+
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.down.pin(backend)?;
+        self.up.pin(backend)?;
+        if let Some(inject) = &self.inject {
+            inject.pin(backend)?;
+        }
+        Ok(())
     }
 }
 
@@ -659,6 +689,16 @@ impl PleLayer {
             }
             streams[c] += gated[c] + silu(y);
         }
+        Ok(())
+    }
+
+    fn dense_bytes(&self) -> usize {
+        self.key_proj.dense_bytes() + self.value_proj.dense_bytes()
+    }
+
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.key_proj.pin(backend)?;
+        self.value_proj.pin(backend)?;
         Ok(())
     }
 }
@@ -852,6 +892,23 @@ impl GdnLayer {
     fn output_gate_is_sigmoid(&self) -> bool {
         // Qwen4 sets output_gate_type="sigmoid"; the runtime only implements sigmoid for this checkpoint family.
         true
+    }
+
+    fn dense_bytes(&self) -> usize {
+        self.qkv.dense_bytes()
+            + self.z.dense_bytes()
+            + self.a.dense_bytes()
+            + self.b.dense_bytes()
+            + self.out.dense_bytes()
+    }
+
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.qkv.pin(backend)?;
+        self.z.pin(backend)?;
+        self.a.pin(backend)?;
+        self.b.pin(backend)?;
+        self.out.pin(backend)?;
+        Ok(())
     }
 }
 
@@ -1222,6 +1279,23 @@ impl FullAttnLayer {
         }
         Ok(y)
     }
+
+    fn dense_bytes(&self) -> usize {
+        self.q_proj.dense_bytes()
+            + self.k_proj.dense_bytes()
+            + self.v_proj.dense_bytes()
+            + self.o_proj.dense_bytes()
+            + self.idx_qk_proj.dense_bytes()
+    }
+
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.q_proj.pin(backend)?;
+        self.k_proj.pin(backend)?;
+        self.v_proj.pin(backend)?;
+        self.o_proj.pin(backend)?;
+        self.idx_qk_proj.pin(backend)?;
+        Ok(())
+    }
 }
 
 fn kv_at<'a>(
@@ -1310,6 +1384,49 @@ pub struct Expert {
     pub down: LinearW,
 }
 
+impl Expert {
+    fn dense_bytes(&self) -> usize {
+        self.gate.dense_bytes() + self.up.dense_bytes() + self.down.dense_bytes()
+    }
+
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.gate.pin(backend)?;
+        self.up.pin(backend)?;
+        self.down.pin(backend)?;
+        Ok(())
+    }
+}
+
+/// MoE SwiGLU forward (`down(silu(gate(x)) * up(x))`). All-EXL3 experts take the backend's fused path;
+/// dense/synthetic/mixed experts run the three linears and apply the activation in f32.
+fn swiglu_forward(
+    backend: &dyn Exl3Backend,
+    gate: &LinearW,
+    up: &LinearW,
+    down: &LinearW,
+    x: &[f32],
+) -> Result<Vec<f32>> {
+    if let (LinearW::Exl3(g), LinearW::Exl3(u), LinearW::Exl3(d)) = (gate, up, down) {
+        anyhow::ensure!(
+            g.k == x.len() && u.k == x.len(),
+            "MoE expert gate/up inputs {} / {} != x {}",
+            g.k, u.k, x.len()
+        );
+        anyhow::ensure!(g.n == u.n, "MoE expert gate/up outputs {} / {} differ", g.n, u.n);
+        anyhow::ensure!(
+            d.k == g.n,
+            "MoE expert down input {} != gate/up output {}",
+            d.k, g.n
+        );
+        return backend.forward_swiglu(g, u, d, x);
+    }
+    let g = gate.forward(backend, x, 1)?;
+    let u = up.forward(backend, x, 1)?;
+    anyhow::ensure!(g.len() == u.len(), "MoE expert gate/up outputs {} / {} differ", g.len(), u.len());
+    let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu(a) * b).collect();
+    down.forward(backend, &act, 1)
+}
+
 pub struct MoeLayer {
     pub hidden: usize,
     pub inter: usize,
@@ -1359,11 +1476,7 @@ impl MoeLayer {
     }
 
     fn swiglu(&self, backend: &dyn Exl3Backend, ex: &Expert, x: &[f32]) -> Result<Vec<f32>> {
-        let g = ex.gate.forward(backend, x, 1)?;
-        let u = ex.up.forward(backend, x, 1)?;
-        anyhow::ensure!(g.len() == u.len(), "MoE expert gate/up outputs {} / {} differ", g.len(), u.len());
-        let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu(a) * b).collect();
-        ex.down.forward(backend, &act, 1)
+        swiglu_forward(backend, &ex.gate, &ex.up, &ex.down, x)
     }
 
     fn forward(&self, backend: &dyn Exl3Backend, x: &[f32]) -> Result<Vec<f32>> {
@@ -1387,6 +1500,21 @@ impl MoeLayer {
             y[j] += s * d[j];
         }
         Ok(y)
+    }
+
+    fn dense_bytes(&self) -> usize {
+        self.gate.dense_bytes()
+            + self.shared_gate.dense_bytes()
+            + self.shared.dense_bytes()
+            + self.experts.iter().map(Expert::dense_bytes).sum::<usize>()
+    }
+
+    /// Pin the router, shared-expert gate and shared expert. Routed experts stay on the device LRU.
+    fn pin_hot(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        self.gate.pin(backend)?;
+        self.shared_gate.pin(backend)?;
+        self.shared.pin_hot(backend)?;
+        Ok(())
     }
 }
 
@@ -1608,7 +1736,7 @@ impl Exl3Qwen4 {
         )?;
         let lm_head = LinearW::load(&store, "lm_head")?;
         anyhow::ensure!(lm_head.dims() == (cfg.hidden_size, cfg.vocab_size), "lm_head dims {:?} != ({}, {})", lm_head.dims(), cfg.hidden_size, cfg.vocab_size);
-        Ok(Self {
+        let model = Self {
             cfg,
             root: root.to_path_buf(),
             store,
@@ -1620,7 +1748,81 @@ impl Exl3Qwen4 {
             final_mixer,
             lm_head,
             tokens: Vec::new(),
-        })
+        };
+        model
+            .pin_hot()
+            .with_context(|| "pinning Qwen4 hot modules on EXL3 backend")?;
+        let host_dense = model.host_dense_bytes();
+        let mib = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+        match model.backend_stats() {
+            Some(s) => crate::detail!(
+                "EXL3 Qwen4: backend={} device budget {:.1} MiB, resident {:.1} MiB, pinned {:.1} MiB, cached {} modules / {} dense, host dense {:.1} MiB; hot=non-expert modules pinned, cold=routed experts LRU",
+                model.backend_name,
+                mib(s.budget_bytes),
+                mib(s.resident_bytes),
+                mib(s.pinned_bytes),
+                s.cached_modules,
+                s.cached_dense,
+                mib(host_dense)
+            ),
+            None => crate::detail!(
+                "EXL3 Qwen4: backend={} no device weight cache; host dense {:.1} MiB; hot=non-expert modules pinned (CPU no-op), cold=routed experts LRU",
+                model.backend_name,
+                mib(host_dense)
+            ),
+        }
+        Ok(model)
+    }
+
+    /// Device weight-cache statistics from the active backend (`None` on the CPU reference backend).
+    pub fn backend_stats(&self) -> Option<BackendStats> {
+        self.backend.stats()
+    }
+
+    /// Host bytes of all dense (non-EXL3) linear weights, kept in checkpoint precision.
+    pub fn host_dense_bytes(&self) -> usize {
+        let mut bytes = self.final_mixer.dense_bytes() + self.lm_head.dense_bytes();
+        for p in self.ple.iter().flatten() {
+            bytes += p.dense_bytes();
+        }
+        for block in &self.layers {
+            bytes += match block {
+                Block::Linear { attn_hc, mlp_hc, gdn, moe } => {
+                    attn_hc.dense_bytes() + mlp_hc.dense_bytes() + gdn.dense_bytes() + moe.dense_bytes()
+                }
+                Block::Full { attn_hc, mlp_hc, attn, moe } => {
+                    attn_hc.dense_bytes() + mlp_hc.dense_bytes() + attn.dense_bytes() + moe.dense_bytes()
+                }
+            };
+        }
+        bytes
+    }
+
+    /// Pin every per-token hot module on the backend. Routed experts stay on the device LRU.
+    fn pin_hot(&self) -> Result<()> {
+        let backend = &*self.backend;
+        for p in self.ple.iter().flatten() {
+            p.pin_hot(backend)?;
+        }
+        for block in &self.layers {
+            match block {
+                Block::Linear { attn_hc, mlp_hc, gdn, moe } => {
+                    attn_hc.pin_hot(backend)?;
+                    mlp_hc.pin_hot(backend)?;
+                    gdn.pin_hot(backend)?;
+                    moe.pin_hot(backend)?;
+                }
+                Block::Full { attn_hc, mlp_hc, attn, moe } => {
+                    attn_hc.pin_hot(backend)?;
+                    mlp_hc.pin_hot(backend)?;
+                    attn.pin_hot(backend)?;
+                    moe.pin_hot(backend)?;
+                }
+            }
+        }
+        self.final_mixer.pin_hot(backend)?;
+        self.lm_head.pin(backend)?;
+        Ok(())
     }
 
     pub fn tokens(&self) -> &[u32] {
@@ -1789,6 +1991,27 @@ mod tests {
         (name.to_string(), Dtype::F32, shape, b)
     }
 
+    fn dense_linear(key: &str, k: usize, n: usize, vals: Vec<f32>) -> LinearW {
+        LinearW::Dense { key: key.to_string(), k, n, w: DenseWeight::F32(vals) }
+    }
+
+    fn fake_exl3(key: &str, k: usize, n: usize) -> Exl3Linear {
+        Exl3Linear {
+            key: key.to_string(),
+            k,
+            n,
+            cb: crate::exl3::codebook::Codebook::Inst3,
+            rate: crate::exl3::format::KRate::new(4, false).unwrap(),
+            trellis_shape: [0, 0, 0],
+            trellis: Vec::<i16>::new().into(),
+            suh: vec![1.0; k],
+            svh: vec![1.0; n],
+            bias: None,
+            mcg_marker: false,
+            mul1_marker: false,
+        }
+    }
+
     fn tiny_config() -> Value {
         serde_json::json!({
             "architectures": ["Qwen4MoeForConditionalGeneration"],
@@ -1923,15 +2146,20 @@ mod tests {
         let d = 2usize;
         let rank = 2usize;
         let hd = h * d;
-        let w = |k: usize, n: usize, vals: &[f32]| LinearW::Dense { k, n, w: vals.to_vec() };
+        let w = |key: &str, k: usize, n: usize, vals: &[f32]| LinearW::Dense {
+            key: key.to_string(),
+            k,
+            n,
+            w: DenseWeight::F32(vals.to_vec()),
+        };
         let gr = GatedResidual {
             h,
             d,
             eps: 1e-6,
             norm: vec![0.0; hd],
-            down: w(hd, rank, &[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0]),
-            up: w(rank, hd, &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
-            inject: Some(w(hd, h, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])),
+            down: w("down", hd, rank, &[1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0]),
+            up: w("up", rank, hd, &[1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+            inject: Some(w("inject", hd, h, &[1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])),
         };
         let streams = vec![1.0f32, 2.0, 3.0, 4.0];
         let (post, mixed) = gr.mix(&CpuExl3Backend, &streams).unwrap();
@@ -1982,7 +2210,12 @@ mod tests {
         let kdim = nk * kd;
         let vdim = nv * vd;
         let fdim = 2 * kdim + vdim;
-        let dense = |k: usize, n: usize, w: Vec<f32>| LinearW::Dense { k, n, w };
+        let dense = |key: &str, k: usize, n: usize, w: Vec<f32>| LinearW::Dense {
+            key: key.to_string(),
+            k,
+            n,
+            w: DenseWeight::F32(w),
+        };
         // qkv identity-ish: hidden -> [q(2), k(2), v(4)] by copying x[0] to all q/k and x[1] to all v
         let mut qkv_w = vec![0f32; fdim * hidden];
         for j in 0..2 * kdim {
@@ -2013,11 +2246,11 @@ mod tests {
             vd,
             conv_k,
             eps: 1e-6,
-            qkv: dense(hidden, fdim, qkv_w),
-            z: dense(hidden, vdim, z_w),
-            a: dense(hidden, nv, a_w),
-            b: dense(hidden, nv, b_w),
-            out: dense(vdim, hidden, out_w),
+            qkv: dense("in_proj_qkv", hidden, fdim, qkv_w),
+            z: dense("in_proj_z", hidden, vdim, z_w),
+            a: dense("in_proj_a", hidden, nv, a_w),
+            b: dense("in_proj_b", hidden, nv, b_w),
+            out: dense("out_proj", vdim, hidden, out_w),
             conv_w,
             a_log: vec![0.0; nv],
             dt_bias: vec![0.0; nv],
@@ -2102,11 +2335,311 @@ mod tests {
     }
 
     #[test]
+    fn dense_linear_load_keeps_f16_and_forward_matches_dot_product() {
+        let dir = temp_dir("dense-f16");
+        let (k, n) = (2usize, 2usize);
+        // Row-major [n, k] = [[1, 2], [3, 4]], all exactly representable in F16.
+        let vals = [1.0f32, 2.0, 3.0, 4.0];
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+            .collect();
+        write_safetensors(
+            &dir.join("model.safetensors"),
+            &[("layer.dense.weight", Dtype::F16, vec![n, k], bytes)],
+        );
+        let store = Arc::new(TensorStore::open(&dir).unwrap());
+        // Direct store load keeps the checkpoint dtype; bytes are 2 per element, not 4.
+        let direct = DenseWeight::from_store(&store, "layer.dense.weight").unwrap();
+        assert!(matches!(direct, DenseWeight::F16(_)), "{direct:?}");
+        assert_eq!(direct.bytes(), direct.len() * 2);
+
+        let lw = LinearW::load(&store, "layer.dense").unwrap();
+        let weight = match &lw {
+            LinearW::Dense { key, k, n, w } => {
+                assert_eq!(key, "layer.dense");
+                assert_eq!((*k, *n), (2, 2));
+                assert!(matches!(w, DenseWeight::F16(_)), "{w:?}");
+                assert_eq!(w.dtype_code(), 1);
+                assert_eq!(w.len(), 4);
+                assert_eq!(w.bytes(), w.len() * 2);
+                w
+            }
+            LinearW::Exl3(_) => panic!("expected a dense linear"),
+        };
+        assert_eq!(lw.dense_bytes(), 8);
+
+        let backend = CpuExl3Backend;
+        let x = [1.0f32, 1.0, 2.0, -1.0];
+        let got = lw.forward(&backend, &x, 2).unwrap();
+        // Rows [1, 1] -> [3, 7]; rows [2, -1] -> [0, 2].
+        assert_eq!(got, vec![3.0, 7.0, 0.0, 2.0]);
+        assert_eq!(got, backend.forward_dense("layer.dense", k, n, weight, &x, 2).unwrap());
+
+        // Shape errors stay keyed and explicit.
+        let err = lw.forward(&backend, &[1.0], 1).unwrap_err().to_string();
+        assert!(err.contains("layer.dense") && err.contains("expected 1x2"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moe_swiglu_matches_sequential_for_dense_experts() {
+        let (d, inter) = (4usize, 3usize);
+        let ex = Expert {
+            gate: dense_linear(
+                "moe.gate_proj",
+                d,
+                inter,
+                (0..d * inter).map(|i| (i as f32 * 0.31).sin()).collect(),
+            ),
+            up: dense_linear(
+                "moe.up_proj",
+                d,
+                inter,
+                (0..d * inter).map(|i| (i as f32 * 0.17 + 0.5).cos()).collect(),
+            ),
+            down: dense_linear(
+                "moe.down_proj",
+                inter,
+                d,
+                (0..inter * d).map(|i| (i as f32 * 0.23 + 1.0).sin()).collect(),
+            ),
+        };
+        let x: Vec<f32> = (0..d).map(|i| i as f32 * 0.5 - 0.25).collect();
+        let backend = CpuExl3Backend;
+        let got = swiglu_forward(&backend, &ex.gate, &ex.up, &ex.down, &x).unwrap();
+        let g = ex.gate.forward(&backend, &x, 1).unwrap();
+        let u = ex.up.forward(&backend, &x, 1).unwrap();
+        let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu(a) * b).collect();
+        let want = ex.down.forward(&backend, &act, 1).unwrap();
+        assert_eq!(got.len(), d);
+        assert!(got.iter().zip(want.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "{got:?} vs {want:?}");
+
+        // Gate/up width mismatch is still reported instead of truncating the activation.
+        let wide = dense_linear("moe.wide_up", d, inter + 1, vec![0.0; d * (inter + 1)]);
+        let err = swiglu_forward(&backend, &ex.gate, &wide, &ex.down, &x).unwrap_err().to_string();
+        assert!(err.contains("gate/up outputs"), "{err}");
+    }
+
+    #[test]
+    fn moe_forward_routes_dense_experts_through_swiglu() {
+        let (d, inter, n_experts) = (4usize, 3usize, 2usize);
+        let expert = |prefix: &str, seed: f32| Expert {
+            gate: dense_linear(
+                &format!("{prefix}.gate_proj"),
+                d,
+                inter,
+                (0..d * inter).map(|i| (i as f32 * 0.31 + seed).sin()).collect(),
+            ),
+            up: dense_linear(
+                &format!("{prefix}.up_proj"),
+                d,
+                inter,
+                (0..d * inter).map(|i| (i as f32 * 0.17 + seed).cos()).collect(),
+            ),
+            down: dense_linear(
+                &format!("{prefix}.down_proj"),
+                inter,
+                d,
+                (0..inter * d).map(|i| (i as f32 * 0.23 + seed).sin()).collect(),
+            ),
+        };
+        let moe = MoeLayer {
+            hidden: d,
+            inter,
+            n_experts,
+            topk: 1,
+            routed_scaling: 1.0,
+            norm_topk: true,
+            gate: dense_linear(
+                "moe.gate",
+                d,
+                n_experts,
+                (0..d * n_experts).map(|i| (i as f32 * 0.7).sin()).collect(),
+            ),
+            shared_gate: dense_linear(
+                "moe.shared_expert_gate",
+                d,
+                1,
+                (0..d).map(|i| (i as f32 * 0.9).cos()).collect(),
+            ),
+            experts: (0..n_experts)
+                .map(|e| expert(&format!("moe.experts.{e}"), e as f32))
+                .collect(),
+            shared: expert("moe.shared_expert", 0.4),
+        };
+        let x: Vec<f32> = (0..d).map(|i| i as f32 * 0.5 - 0.25).collect();
+        let backend = CpuExl3Backend;
+        let got = moe.forward(&backend, &x).unwrap();
+
+        // Reference: same routing, then routed/shared experts through the SwiGLU helper.
+        let logits = moe.gate.forward(&backend, &x, 1).unwrap();
+        let (idx, weights) = route_topk(&logits, moe.topk, moe.norm_topk, moe.routed_scaling);
+        let mut want = vec![0f32; d];
+        for (e, w) in idx.iter().zip(weights.iter()) {
+            let ex = &moe.experts[*e];
+            let y = swiglu_forward(&backend, &ex.gate, &ex.up, &ex.down, &x).unwrap();
+            for j in 0..d {
+                want[j] += w * y[j];
+            }
+        }
+        let sg = moe.shared_gate.forward(&backend, &x, 1).unwrap();
+        let s = sigmoid(sg[0]);
+        let shared_y = swiglu_forward(&backend, &moe.shared.gate, &moe.shared.up, &moe.shared.down, &x).unwrap();
+        for j in 0..d {
+            want[j] += s * shared_y[j];
+        }
+        assert_eq!(got.len(), d);
+        assert!(got.iter().zip(want.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "{got:?} vs {want:?}");
+    }
+
+    #[test]
+    fn swiglu_helper_uses_backend_fusion_only_for_all_exl3() {
+        use crate::exl3::format::RaggedExperts;
+        use std::cell::Cell;
+
+        #[derive(Default)]
+        struct CountingBackend {
+            sequential: Cell<usize>,
+            fused: Cell<usize>,
+        }
+        impl Exl3Backend for CountingBackend {
+            fn name(&self) -> &'static str {
+                "counting"
+            }
+            fn forward(
+                &self,
+                linear: &Exl3Linear,
+                _ragged: Option<&RaggedExperts>,
+                _expert_idx: usize,
+                _x: &[f32],
+                _m: usize,
+            ) -> Result<Vec<f32>> {
+                self.sequential.set(self.sequential.get() + 1);
+                Ok(vec![1.0; linear.n])
+            }
+            fn forward_swiglu(
+                &self,
+                gate: &Exl3Linear,
+                up: &Exl3Linear,
+                down: &Exl3Linear,
+                _x: &[f32],
+            ) -> Result<Vec<f32>> {
+                assert_eq!(gate.n, up.n);
+                assert_eq!(down.k, gate.n);
+                self.fused.set(self.fused.get() + 1);
+                Ok(vec![0.25; down.n])
+            }
+        }
+
+        let backend = CountingBackend::default();
+        let x = vec![0.5f32; 4];
+        let got = swiglu_forward(
+            &backend,
+            &LinearW::Exl3(fake_exl3("gate", 4, 3)),
+            &LinearW::Exl3(fake_exl3("up", 4, 3)),
+            &LinearW::Exl3(fake_exl3("down", 3, 2)),
+            &x,
+        )
+        .unwrap();
+        assert_eq!(got, vec![0.25; 2]);
+        assert_eq!((backend.fused.get(), backend.sequential.get()), (1, 0));
+
+        // Mixing one dense linear falls back to the three sequential forwards.
+        let mixed = swiglu_forward(
+            &backend,
+            &LinearW::Exl3(fake_exl3("gate", 4, 3)),
+            &dense_linear("dense_up", 4, 3, vec![0.5; 12]),
+            &dense_linear("dense_down", 3, 2, vec![0.5; 6]),
+            &x,
+        )
+        .unwrap();
+        assert_eq!(mixed.len(), 2);
+        assert_eq!((backend.fused.get(), backend.sequential.get()), (1, 1));
+    }
+
+    #[test]
+    fn moe_pin_hot_pins_router_and_shared_but_not_routed_experts() {
+        use crate::exl3::format::RaggedExperts;
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct PinRecorder {
+            pinned: RefCell<Vec<String>>,
+        }
+        impl Exl3Backend for PinRecorder {
+            fn name(&self) -> &'static str {
+                "pin-recorder"
+            }
+            fn forward(
+                &self,
+                _linear: &Exl3Linear,
+                _ragged: Option<&RaggedExperts>,
+                _expert_idx: usize,
+                _x: &[f32],
+                _m: usize,
+            ) -> Result<Vec<f32>> {
+                unreachable!("pin test does not run forward")
+            }
+            fn pin_linear(&self, linear: &Exl3Linear) -> Result<()> {
+                self.pinned.borrow_mut().push(linear.key.clone());
+                Ok(())
+            }
+            fn pin_dense(&self, key: &str, _k: usize, _n: usize, _w: &DenseWeight) -> Result<()> {
+                self.pinned.borrow_mut().push(key.to_string());
+                Ok(())
+            }
+        }
+
+        let dense = |key: &str| dense_linear(key, 2, 1, vec![1.0, 0.0]);
+        let moe = MoeLayer {
+            hidden: 2,
+            inter: 1,
+            n_experts: 2,
+            topk: 1,
+            routed_scaling: 1.0,
+            norm_topk: true,
+            gate: dense("moe.gate"),
+            shared_gate: dense("moe.shared_expert_gate"),
+            experts: (0..2)
+                .map(|e| Expert {
+                    gate: dense(&format!("moe.experts.{e}.gate_proj")),
+                    up: dense(&format!("moe.experts.{e}.up_proj")),
+                    down: dense(&format!("moe.experts.{e}.down_proj")),
+                })
+                .collect(),
+            shared: Expert {
+                gate: LinearW::Exl3(fake_exl3("moe.shared_expert.gate_proj", 2, 2)),
+                up: dense("moe.shared_expert.up_proj"),
+                down: dense("moe.shared_expert.down_proj"),
+            },
+        };
+        let recorder = PinRecorder::default();
+        moe.pin_hot(&recorder).unwrap();
+        let pinned = recorder.pinned.borrow();
+        assert_eq!(
+            pinned.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec![
+                "moe.gate",
+                "moe.shared_expert_gate",
+                "moe.shared_expert.gate_proj",
+                "moe.shared_expert.up_proj",
+                "moe.shared_expert.down_proj",
+            ]
+        );
+        assert!(pinned.iter().all(|k| !k.contains(".experts.")), "{pinned:?}");
+        // Routed experts still count toward host dense bytes even though they stay on the device LRU.
+        assert_eq!(moe.dense_bytes(), 10 * 8);
+    }
+
+    #[test]
     fn tiny_model_prefill_step_reset_and_prefix_reuse() {
         // group 64 reference spec exercises KVarN tile sealing after 64 tokens.
         let spec = KvarnSpec { id: 0, name: "kvarn_ref", k_bits: 0, v_bits: 0, group: 64 };
         let dir = build_tiny_model(spec);
         let mut m = Exl3Qwen4::open(&dir, Exl3BackendKind::Cpu, None).unwrap();
+        assert!(m.backend_stats().is_none(), "CPU backend has no device weight cache");
+        assert!(m.host_dense_bytes() > 0, "synthetic all-dense fixture reports host dense bytes");
         let logits = m.prefill(&[1, 2, 3]).unwrap();
         assert_eq!(logits.len(), 16);
         assert!(logits.iter().all(|v| v.is_finite()));

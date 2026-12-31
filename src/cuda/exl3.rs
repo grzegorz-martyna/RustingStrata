@@ -1,14 +1,20 @@
-//! CUDA EXL3 backend: fused trellis dequant-GEMV/GEMM plus the input/output `H_128` transforms.
+//! CUDA EXL3 backend: fused trellis dequant-GEMV/GEMM, the input/output `H_128` transforms, dense checkpoint-precision
+//! GEMV/GEMM, and a fused MoE SwiGLU path.
 //!
 //! The kernels live in their own NVRTC module (`exl3_kernels.cu`) so the core `kernels.cu` module and its kernel
 //! count stay unchanged. `Exl3CudaBackend` borrows a live [`Gpu`] or owns an `Arc<Gpu>` and implements the shared
 //! [`Exl3Backend`] seam.
 //! Ragged mixed-K expert tables are uploaded as-is (`[expert_ptr, k_rate, codebook_id, shape_stride]`) and the
 //! kernel derives each expert's own payload offset, so no expert is padded to the widest rate.
+//!
+//! Device weight cache: one byte-budgeted LRU holds both EXL3 modules and dense linear weights. Hot non-expert
+//! modules and dense weights are pinned (never evicted) by the runtime, while routed experts stay LRU/offloaded.
+//! The default budget comes from free device memory minus a reserve (`STRATA_EXL3_GPU_CACHE_MB` overrides it,
+//! `STRATA_EXL3_GPU_RESERVE_MB` changes the reserve).
 
 use super::{Gpu, cfg};
 use crate::backend::Backend;
-use crate::exl3::backend::{Exl3Backend, KernelPlan, expert_trellis, plan_kernel};
+use crate::exl3::backend::{BackendStats, DenseWeight, Exl3Backend, KernelPlan, expert_trellis, plan_kernel};
 use crate::exl3::format::RaggedExperts;
 use crate::exl3::runtime::Exl3Linear;
 use crate::exl3::trellis::{INV_SQRT_128_EXACT, tensor_core_perm_inverse};
@@ -17,11 +23,13 @@ use cudarc::driver::{CudaFunction, PushKernelArg};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Default byte budget for the uploaded `DeviceLinear` cache (1 GiB).
+/// Fallback byte budget for the uploaded weight cache when free device memory cannot be queried (1 GiB).
 const DEFAULT_CACHE_BUDGET_BYTES: usize = 1 << 30;
+/// Default memory left free on the device for activations and other buffers when the budget is auto-sized.
+const DEFAULT_RESERVE_BYTES: usize = 512 << 20;
 
 /// The complete device source for the EXL3 kernel module: injected `tensor_core_perm_inverse` lookup table and the
 /// exact `fp32` `1/sqrt(128)` constant, followed by the kernels.
@@ -45,6 +53,9 @@ struct Functions {
     gemm: CudaFunction,
     hadamard_in: CudaFunction,
     hadamard_out: CudaFunction,
+    swiglu: CudaFunction,
+    dense_gemv: CudaFunction,
+    dense_gemm: CudaFunction,
 }
 
 /// One uploaded EXL3 module/expert on the device. Owns its device buffers; the byte count feeds the backend's
@@ -69,6 +80,19 @@ impl DeviceLinear {
     fn bias_addr(&self) -> u64 { self.bias.as_ref().map_or(0, |b| b.addr()) }
 }
 
+/// One uploaded dense linear weight in its checkpoint precision (F32/F16/BF16 words).
+struct DeviceDense {
+    buf: crate::backend::Buf,
+    bytes: usize,
+    tracker: Arc<AtomicUsize>,
+}
+
+impl Drop for DeviceDense {
+    fn drop(&mut self) {
+        self.tracker.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
     key: String,
@@ -87,6 +111,54 @@ struct CacheKey {
     suh_len: usize,
     svh_len: usize,
     bias_len: usize,
+}
+
+/// Identity of a dense linear weight in the device cache. The pointer/length and a content sample guard against a
+/// freed and reused allocation colliding with a stale entry.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DenseKey {
+    key: String,
+    k: usize,
+    n: usize,
+    dtype: u8,
+    ptr: usize,
+    len: usize,
+    sample: u64,
+}
+
+fn dense_sample(w: &DenseWeight) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100_0000_01b3);
+    };
+    match w {
+        DenseWeight::F32(v) => {
+            mix(&mut h, v.len() as u64);
+            for i in [0, v.len() / 3, v.len() / 2, v.len() * 2 / 3, v.len().saturating_sub(1)] {
+                if let Some(x) = v.get(i) { mix(&mut h, x.to_bits() as u64); }
+            }
+        }
+        DenseWeight::F16(v) | DenseWeight::BF16(v) => {
+            mix(&mut h, v.len() as u64);
+            for i in [0, v.len() / 3, v.len() / 2, v.len() * 2 / 3, v.len().saturating_sub(1)] {
+                if let Some(&x) = v.get(i) { mix(&mut h, x as u64); }
+            }
+        }
+    }
+    h
+}
+
+/// Cache entries share one byte budget: EXL3 modules and dense weights compete for the same device space.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum WeightKey {
+    Linear(CacheKey),
+    Dense(DenseKey),
+}
+
+enum DeviceWeight {
+    Linear(Arc<DeviceLinear>),
+    Dense(Arc<DeviceDense>),
 }
 
 fn sample_words(linear: &Exl3Linear, plan: &KernelPlan) -> u64 {
@@ -144,19 +216,55 @@ fn default_cache_budget_bytes() -> usize {
     cache_budget_from_mb_str(value.as_deref())
 }
 
-/// Pure LRU eviction planner: given `(key, bytes, last_use)` entries, return the least-recently-used keys to drop
-/// before inserting `incoming_bytes` under `budget`. An entry larger than the whole budget is still allowed: all
-/// other entries are evicted and the incoming upload proceeds.
-fn plan_evictions<K: Clone>(entries: &[(K, usize, u64)], incoming_bytes: usize, budget: usize) -> Vec<K> {
-    let used = entries.iter().fold(0usize, |acc, (_, bytes, _)| acc.saturating_add(*bytes));
+fn reserve_bytes_from_mb_str(value: Option<&str>) -> usize {
+    parse_cache_budget_mb(value).unwrap_or(DEFAULT_RESERVE_BYTES)
+}
+
+fn default_reserve_bytes() -> usize {
+    let value = std::env::var("STRATA_EXL3_GPU_RESERVE_MB").ok();
+    reserve_bytes_from_mb_str(value.as_deref())
+}
+
+/// Auto device-weight budget from free device memory: keep `reserve` free for activations and other buffers, but
+/// never hold back more than a quarter of the free memory. `STRATA_EXL3_GPU_CACHE_MB` overrides this entirely.
+fn auto_budget_from_free(free: usize, reserve: usize) -> usize {
+    let hold = reserve.min(free / 4);
+    free - hold
+}
+
+/// Admit a hot module/dense weight into the pinned set only while the pinned bytes still fit the device budget.
+/// Modules beyond the budget stay in the evictable LRU, so a small GPU falls back to the old LRU behaviour
+/// instead of overcommitting VRAM with module uploads that exceed the budget.
+fn admit_pin(pinned_bytes: usize, incoming_bytes: usize, budget: usize) -> bool {
+    pinned_bytes.saturating_add(incoming_bytes) <= budget
+}
+
+fn budget_for_gpu(gpu: &Gpu) -> usize {
+    if let Ok(v) = std::env::var("STRATA_EXL3_GPU_CACHE_MB") {
+        if let Some(bytes) = parse_cache_budget_mb(Some(&v)) {
+            return bytes;
+        }
+    }
+    match Backend::mem_info(gpu) {
+        Ok((free, _)) => auto_budget_from_free(free, default_reserve_bytes()),
+        Err(_) => default_cache_budget_bytes(),
+    }
+}
+
+/// Pure LRU eviction planner: given `(key, bytes, last_use, pinned)` entries, return the least-recently-used
+/// unpinned keys to drop before inserting `incoming_bytes` under `budget`. Pinned entries are never evicted even
+/// when they exceed the budget; an unpinned entry larger than the whole budget is still allowed (all other
+/// unpinned entries are evicted and the incoming upload proceeds).
+fn plan_evictions<K: Clone>(entries: &[(K, usize, u64, bool)], incoming_bytes: usize, budget: usize) -> Vec<K> {
+    let used = entries.iter().fold(0usize, |acc, (_, bytes, _, _)| acc.saturating_add(*bytes));
     if used.saturating_add(incoming_bytes) <= budget {
         return Vec::new();
     }
-    let mut order: Vec<&(K, usize, u64)> = entries.iter().collect();
-    order.sort_by_key(|(_, _, last_use)| *last_use);
+    let mut order: Vec<&(K, usize, u64, bool)> = entries.iter().filter(|(_, _, _, pinned)| !*pinned).collect();
+    order.sort_by_key(|(_, _, last_use, _)| *last_use);
     let mut used = used;
     let mut evict = Vec::new();
-    for (key, bytes, _) in order {
+    for (key, bytes, _, _) in order {
         if used.saturating_add(incoming_bytes) <= budget {
             break;
         }
@@ -170,6 +278,7 @@ struct LruEntry<V> {
     value: V,
     bytes: usize,
     last_use: u64,
+    pinned: bool,
 }
 
 /// Byte-budgeted LRU map. Maps contain no CUDA state so the recency/budget behavior is unit-testable directly.
@@ -185,6 +294,7 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
         Self { entries: HashMap::new(), clock: 0, bytes: 0, budget }
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize { self.entries.len() }
 
     #[cfg(test)]
@@ -213,8 +323,8 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
     where
         K: Clone,
     {
-        let snapshot: Vec<(K, usize, u64)> = self.entries.iter()
-            .map(|(k, e)| (k.clone(), e.bytes, e.last_use))
+        let snapshot: Vec<(K, usize, u64, bool)> = self.entries.iter()
+            .map(|(k, e)| (k.clone(), e.bytes, e.last_use, e.pinned))
             .collect();
         let victims = plan_evictions(&snapshot, incoming_bytes, self.budget);
         let mut removed = Vec::with_capacity(victims.len());
@@ -227,13 +337,39 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
         removed
     }
 
-    fn insert(&mut self, key: K, value: V, bytes: usize) {
+    fn insert(&mut self, key: K, value: V, bytes: usize, pinned: bool) {
         let tick = self.next_use();
-        if let Some(old) = self.entries.insert(key, LruEntry { value, bytes, last_use: tick }) {
+        if let Some(old) = self.entries.insert(key, LruEntry { value, bytes, last_use: tick, pinned }) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         self.bytes = self.bytes.saturating_add(bytes);
     }
+
+    /// Refresh recency and pin an existing entry only if the pinned set still fits the budget. Returns `Some(true)`
+    /// when the entry is now pinned, `Some(false)` when it exists but the pinned budget is full, `None` if absent.
+    fn pin_if_fits(&mut self, key: &K) -> Option<bool> {
+        let tick = self.next_use();
+        let budget = self.budget;
+        let pinned = self.pinned_bytes();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_use = tick;
+        if entry.pinned {
+            return Some(true);
+        }
+        if admit_pin(pinned, entry.bytes, budget) {
+            entry.pinned = true;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    fn pinned_bytes(&self) -> usize {
+        self.entries.values().filter(|e| e.pinned).fold(0usize, |acc, e| acc.saturating_add(e.bytes))
+    }
+
+    #[cfg(test)]
+    fn count_pinned(&self) -> usize { self.entries.values().filter(|e| e.pinned).count() }
 }
 
 struct LinearSizes {
@@ -261,19 +397,32 @@ fn linear_sizes(linear: &Exl3Linear, plan: &KernelPlan) -> Result<LinearSizes> {
     Ok(LinearSizes { trellis, suh, svh, bias, total })
 }
 
-/// CUDA EXL3 backend bound to one [`Gpu`]. Device weight buffers are cached per module/expert in a byte-budgeted LRU
-/// and accounted exactly; activation workspace is allocated per call (`m * (k + n) * 4` bytes) and freed on return.
+/// Cache counters shared by the EXL3 and dense weight paths (updated under the cache lock or with relaxed atomics).
+#[derive(Default)]
+struct CacheCounters {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    upload_bytes: AtomicU64,
+    evictions: AtomicU64,
+}
+
+/// CUDA EXL3 backend bound to one [`Gpu`]. Device weight buffers (EXL3 modules and dense linear weights) are cached
+/// in one byte-budgeted LRU and accounted exactly; activation workspace is allocated per call
+/// (`m * (k + n) * 4` bytes) and freed on return. Hot modules/dense weights can be pinned so eviction only drops
+/// cold expert entries.
 pub struct Exl3CudaBackend<'a> {
     gpu: GpuRef<'a>,
     fns: Functions,
-    cache: Mutex<LruCache<CacheKey, Arc<DeviceLinear>>>,
+    cache: Mutex<LruCache<WeightKey, DeviceWeight>>,
     device_bytes: Arc<AtomicUsize>,
+    counters: CacheCounters,
 }
 
 impl<'a> Exl3CudaBackend<'a> {
     /// Compile/load the dedicated EXL3 kernel module for `gpu`'s architecture and build a backend borrowing it.
     pub fn new(gpu: &'a Gpu) -> Result<Self> {
-        Self::build(GpuRef::Borrowed(gpu), default_cache_budget_bytes())
+        let budget = budget_for_gpu(gpu);
+        Self::build(GpuRef::Borrowed(gpu), budget)
     }
 
     /// Borrowing constructor with an explicit device-weight cache budget in bytes.
@@ -294,20 +443,38 @@ impl<'a> Exl3CudaBackend<'a> {
             gemm: load("exl3_gemm")?,
             hadamard_in: load("exl3_hadamard_in")?,
             hadamard_out: load("exl3_hadamard_out")?,
+            swiglu: load("exl3_swiglu")?,
+            dense_gemv: load("exl3_dense_gemv")?,
+            dense_gemm: load("exl3_dense_gemm")?,
         };
+        crate::detail!(
+            "EXL3 CUDA weight cache budget {:.2} GiB (pinned modules/dense weights are never evicted; routed experts LRU)",
+            budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+        );
         Ok(Self {
             gpu,
             fns,
             cache: Mutex::new(LruCache::new(budget_bytes)),
             device_bytes: Arc::new(AtomicUsize::new(0)),
+            counters: CacheCounters::default(),
         })
     }
 
-    /// Bytes of EXL3 weights currently uploaded/resident on the device through this backend.
+    /// Bytes of EXL3 and dense weights currently uploaded/resident on the device through this backend.
     pub fn device_weight_bytes(&self) -> usize { self.device_bytes.load(Ordering::Relaxed) }
 
-    /// Number of cached uploaded module/expert entries.
-    pub fn cached_modules(&self) -> usize { self.cache.lock().map_or(0, |c| c.len()) }
+    /// Number of cached uploaded module/expert entries (including pinned hot modules).
+    pub fn cached_modules(&self) -> usize {
+        self.cache.lock().map_or(0, |c| c.entries.values().filter(|e| matches!(e.value, DeviceWeight::Linear(_))).count())
+    }
+
+    /// Number of cached dense linear weights.
+    pub fn cached_dense(&self) -> usize {
+        self.cache.lock().map_or(0, |c| c.entries.values().filter(|e| matches!(e.value, DeviceWeight::Dense(_))).count())
+    }
+
+    /// Bytes held by pinned (never evicted) modules and dense weights.
+    pub fn pinned_bytes(&self) -> usize { self.cache.lock().map_or(0, |c| c.pinned_bytes()) }
 
     /// Set the byte budget for cached uploaded module/expert entries. Eviction is applied on the next upload.
     pub fn set_cache_budget_bytes(&self, bytes: usize) {
@@ -316,7 +483,7 @@ impl<'a> Exl3CudaBackend<'a> {
         }
     }
 
-    /// Current byte budget for the uploaded `DeviceLinear` cache.
+    /// Current byte budget for the unified EXL3/dense device weight cache.
     pub fn cache_budget_bytes(&self) -> usize {
         self.cache.lock().map_or(DEFAULT_CACHE_BUDGET_BYTES, |c| c.budget_bytes())
     }
@@ -367,8 +534,8 @@ impl<'a> Exl3CudaBackend<'a> {
         Ok(Arc::new(DeviceLinear { trellis, suh, svh, bias, meta, bytes: total, tracker: self.device_bytes.clone() }))
     }
 
-    fn device_linear(&self, linear: &Exl3Linear, ragged: Option<&RaggedExperts>, plan: &KernelPlan) -> Result<Arc<DeviceLinear>> {
-        let key = CacheKey {
+    fn linear_key(&self, linear: &Exl3Linear, ragged: Option<&RaggedExperts>, plan: &KernelPlan) -> CacheKey {
+        CacheKey {
             key: linear.key.clone(),
             trellis_ptr: linear.trellis().as_ptr() as usize,
             trellis_len: linear.trellis().len(),
@@ -385,17 +552,116 @@ impl<'a> Exl3CudaBackend<'a> {
             suh_len: linear.suh.len(),
             svh_len: linear.svh.len(),
             bias_len: linear.bias.as_ref().map_or(0, |b| b.len()),
-        };
+        }
+    }
+
+    fn device_linear(&self, linear: &Exl3Linear, ragged: Option<&RaggedExperts>, plan: &KernelPlan) -> Result<Arc<DeviceLinear>> {
+        let key = WeightKey::Linear(self.linear_key(linear, ragged, plan));
         let sizes = linear_sizes(linear, plan)?;
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
-        if let Some(d) = cache.get(&key) { return Ok(d.clone()); }
-        // Evict least-recently-used entries before uploading; if this one module exceeds the budget, evict all others
-        // and still allow the upload. Evicted `Arc`s only decrement the atomic tracker on drop when unheld.
+        if let Some(entry) = cache.get(&key) {
+            self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            if let DeviceWeight::Linear(d) = entry { return Ok(d.clone()); }
+            unreachable!("linear key maps to a dense cache entry");
+        }
+        self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        // Evict least-recently-used unpinned entries before uploading; if this one module exceeds the budget, all
+        // unpinned entries are evicted and the upload still proceeds. Pinned hot modules are never evicted.
         let evicted = cache.evict_for(sizes.total);
+        self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         drop(evicted);
         let dev = self.upload(linear, plan, &sizes)?;
-        cache.insert(key, dev.clone(), sizes.total);
+        self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
+        cache.insert(key, DeviceWeight::Linear(dev.clone()), sizes.total, false);
         Ok(dev)
+    }
+
+    fn dense_key(key: &str, k: usize, n: usize, w: &DenseWeight) -> DenseKey {
+        DenseKey {
+            key: key.to_string(),
+            k,
+            n,
+            dtype: w.dtype_code(),
+            ptr: match w {
+                DenseWeight::F32(v) => v.as_ptr() as usize,
+                DenseWeight::F16(v) | DenseWeight::BF16(v) => v.as_ptr() as usize,
+            },
+            len: w.len(),
+            sample: dense_sample(w),
+        }
+    }
+
+    fn upload_dense(&self, w: &DenseWeight) -> Result<Arc<DeviceDense>> {
+        let bytes = w.to_le_bytes();
+        let buf = Backend::alloc(&*self.gpu, bytes.len().max(1))?;
+        if !bytes.is_empty() {
+            Backend::htod(&*self.gpu, &bytes, &buf, 0)?;
+        }
+        let total = bytes.len();
+        self.device_bytes.fetch_add(total, Ordering::Relaxed);
+        Ok(Arc::new(DeviceDense { buf, bytes: total, tracker: self.device_bytes.clone() }))
+    }
+
+    /// Insert or pin a dense weight in the unified cache under the lock. Shared by `device_dense` and `pin_dense`.
+    fn cache_dense_locked(
+        &self,
+        cache: &mut LruCache<WeightKey, DeviceWeight>,
+        key: WeightKey,
+        k: usize,
+        n: usize,
+        w: &DenseWeight,
+        pin: bool,
+    ) -> Result<Arc<DeviceDense>> {
+        let bytes = k.checked_mul(n).and_then(|v| v.checked_mul(match w.dtype_code() { 0 => 4, _ => 2 }))
+            .ok_or_else(|| anyhow::anyhow!("dense weight size overflow"))?;
+        if let Some(entry) = cache.get(&key) {
+            let DeviceWeight::Dense(d) = entry else { unreachable!("dense key maps to a linear cache entry") };
+            let d = d.clone();
+            if pin {
+                cache.pin_if_fits(&key);
+            } else {
+                self.counters.hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(d);
+        }
+        if !pin {
+            self.counters.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        let evicted = cache.evict_for(bytes);
+        self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop(evicted);
+        let dev = self.upload_dense(w)?;
+        self.counters.upload_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        let admit = pin && admit_pin(cache.pinned_bytes(), bytes, cache.budget_bytes());
+        cache.insert(key, DeviceWeight::Dense(dev.clone()), bytes, admit);
+        Ok(dev)
+    }
+
+    fn device_dense(&self, key: &str, k: usize, n: usize, w: &DenseWeight) -> Result<Arc<DeviceDense>> {
+        let key = WeightKey::Dense(Self::dense_key(key, k, n, w));
+        let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
+        self.cache_dense_locked(&mut cache, key, k, n, w, false)
+    }
+
+    /// Keep one EXL3 module resident: upload it if needed and mark it pinned so the LRU skips it forever.
+    fn pin_linear_impl(&self, linear: &Exl3Linear) -> Result<()> {
+        let plan = plan_kernel(linear, None, 0)?;
+        let _ = expert_trellis(linear, &plan)?;
+        let sizes = linear_sizes(linear, &plan)?;
+        let key = WeightKey::Linear(self.linear_key(linear, None, &plan));
+        let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
+        // Already cached: pin it if the pinned budget still fits, otherwise leave it in the evictable LRU.
+        if cache.pin_if_fits(&key).is_some() {
+            return Ok(());
+        }
+        let evicted = cache.evict_for(sizes.total);
+        self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop(evicted);
+        let dev = self.upload(linear, &plan, &sizes)?;
+        self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
+        let admit = admit_pin(cache.pinned_bytes(), sizes.total, cache.budget_bytes());
+        cache.insert(key, DeviceWeight::Linear(dev), sizes.total, admit);
+        Ok(())
     }
 
     fn launch_gemv(&self, dev: &DeviceLinear, plan: &KernelPlan, x_rot: &crate::backend::Buf, y_rot: &crate::backend::Buf) -> Result<()> {
@@ -434,12 +700,13 @@ impl<'a> Exl3CudaBackend<'a> {
         Ok(())
     }
 
-    fn launch_hadamard_in(&self, act: &crate::backend::Buf, suh: &crate::backend::Buf, m: usize, k: usize) -> Result<()> {
+    /// `out[row, col] = H_128(x[row, col] * suh[col])`. `x` and `out` may alias.
+    fn launch_hadamard_in(&self, x: &crate::backend::Buf, suh: &crate::backend::Buf, out: &crate::backend::Buf, m: usize, k: usize) -> Result<()> {
         let m = i32::try_from(m).context("EXL3 batch row count overflows i32")?;
         let k = i32::try_from(k).context("EXL3 k overflows i32")?;
-        let x = act.addr();
+        let x = x.addr();
         let s = suh.addr();
-        let out = act.addr();
+        let out = out.addr();
         let mut b = self.gpu.stream.launch_builder(&self.fns.hadamard_in);
         b.arg(&x).arg(&s).arg(&out).arg(&m).arg(&k);
         unsafe { b.launch(cfg(((k as u32) / 128, m as u32), 128, 0)) }.context("launch exl3_hadamard_in")?;
@@ -458,12 +725,105 @@ impl<'a> Exl3CudaBackend<'a> {
         unsafe { b.launch(cfg(((n as u32) / 128, m as u32), 128, 0)) }.context("launch exl3_hadamard_out")?;
         Ok(())
     }
+
+    /// One full EXL3 projection on already-uploaded activation `x_dev` (`m` rows): input Hadamard into `scratch`
+    /// (`m*k*4` bytes), GEMV/GEMM into `out` (`m*n*4` bytes), output Hadamard/bias in place. `scratch` may alias
+    /// `x_dev` (the input Hadamard is in place safe); `out` must not alias `scratch` or `x_dev`.
+    fn run_proj(
+        &self,
+        dev: &DeviceLinear,
+        plan: &KernelPlan,
+        m: usize,
+        x_dev: &crate::backend::Buf,
+        scratch: &crate::backend::Buf,
+        out: &crate::backend::Buf,
+    ) -> Result<()> {
+        self.launch_hadamard_in(x_dev, &dev.suh, scratch, m, plan.k)?;
+        if plan.uses_gemv(m) {
+            self.launch_gemv(dev, plan, scratch, out)?;
+        } else {
+            self.launch_gemm(dev, plan, m, scratch, out)?;
+        }
+        self.launch_hadamard_out(dev, out, m, plan.n)
+    }
+
+    /// `out[i] = silu(g[i]) * u[i]` over `n` floats.
+    fn launch_swiglu(&self, g: &crate::backend::Buf, u: &crate::backend::Buf, out: &crate::backend::Buf, n: usize) -> Result<()> {
+        let n_i = i32::try_from(n).context("EXL3 SwiGLU length overflows i32")?;
+        let ga = g.addr();
+        let ua = u.addr();
+        let oa = out.addr();
+        let mut b = self.gpu.stream.launch_builder(&self.fns.swiglu);
+        b.arg(&ga).arg(&ua).arg(&oa).arg(&n_i);
+        unsafe { b.launch(cfg(((n as u32).div_ceil(256), 1), 256, 0)) }.context("launch exl3_swiglu")?;
+        Ok(())
+    }
+
+    /// Dense checkpoint-precision GEMV (`m == 1`) or GEMM (`m > 1`) on already-uploaded `x` into `y`.
+    fn launch_dense(
+        &self,
+        dev: &DeviceDense,
+        k: usize,
+        n: usize,
+        dtype: u8,
+        m: usize,
+        x: &crate::backend::Buf,
+        y: &crate::backend::Buf,
+    ) -> Result<()> {
+        let k_i = i32::try_from(k).context("EXL3 dense k overflows i32")?;
+        let n_i = i32::try_from(n).context("EXL3 dense n overflows i32")?;
+        let dtype_i = dtype as i32;
+        let w = dev.buf.addr();
+        let xa = x.addr();
+        let ya = y.addr();
+        let gx = (n as u32).div_ceil(16);
+        if m == 1 {
+            let mut b = self.gpu.stream.launch_builder(&self.fns.dense_gemv);
+            b.arg(&w).arg(&xa).arg(&ya).arg(&k_i).arg(&n_i).arg(&dtype_i);
+            unsafe { b.launch(cfg((gx, 1), 256, 0)) }.context("launch exl3_dense_gemv")?;
+        } else {
+            if m > 65535 {
+                bail!("EXL3 dense GEMM: batch rows {m} exceed the grid limit 65535");
+            }
+            let m_i = i32::try_from(m).context("EXL3 dense GEMM batch row count overflows i32")?;
+            let mut b = self.gpu.stream.launch_builder(&self.fns.dense_gemm);
+            b.arg(&w).arg(&xa).arg(&ya).arg(&m_i).arg(&k_i).arg(&n_i).arg(&dtype_i);
+            unsafe { b.launch(cfg((gx, m as u32), 256, 0)) }.context("launch exl3_dense_gemm")?;
+        }
+        Ok(())
+    }
+
+    /// Validate dense linear dimensions and the activation shape.
+    fn validate_dense(key: &str, k: usize, n: usize, w: &DenseWeight, x: &[f32], m: usize) -> Result<()> {
+        if k == 0 || n == 0 {
+            bail!("{key}: zero dense dimension k={k} n={n}");
+        }
+        let want = k.checked_mul(n).ok_or_else(|| anyhow::anyhow!("{key}: dense size overflow"))?;
+        if w.len() != want {
+            bail!("{key}: dense weight has {} values, expected {n}x{k}", w.len());
+        }
+        if x.len() != m.checked_mul(k).ok_or_else(|| anyhow::anyhow!("{key}: x shape overflow"))? {
+            bail!("{key}: x has {} values, expected {m}x{k}", x.len());
+        }
+        // Make sure the kernel launch grid can address the output and input lengths.
+        i32::try_from(k).map_err(|_| anyhow::anyhow!("{key}: dense k={k} overflows i32"))?;
+        i32::try_from(n).map_err(|_| anyhow::anyhow!("{key}: dense n={n} overflows i32"))?;
+        Ok(())
+    }
+
+    fn projected_one(&self, linear: &Exl3Linear) -> Result<(Arc<DeviceLinear>, KernelPlan)> {
+        let plan = plan_kernel(linear, None, 0)?;
+        let _ = expert_trellis(linear, &plan)?;
+        let dev = self.device_linear(linear, None, &plan)?;
+        Ok((dev, plan))
+    }
 }
 
 impl Exl3CudaBackend<'static> {
     /// Owning constructor: the backend keeps `gpu` alive and can be stored as `Box<dyn Exl3Backend + 'static>`.
     pub fn new_owned(gpu: Arc<Gpu>) -> Result<Self> {
-        Exl3CudaBackend::build(GpuRef::Owned(gpu), default_cache_budget_bytes())
+        let budget = budget_for_gpu(&gpu);
+        Exl3CudaBackend::build(GpuRef::Owned(gpu), budget)
     }
 
     /// Owning constructor with an explicit device-weight cache budget in bytes.
@@ -506,17 +866,130 @@ impl Exl3Backend for Exl3CudaBackend<'_> {
         let out = Backend::alloc(&*self.gpu, out_bytes)?;
         let xb = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), x.len() * 4) };
         Backend::htod(&*self.gpu, xb, &act, 0)?;
-        self.launch_hadamard_in(&act, &dev.suh, m, plan.k)?;
-        if plan.uses_gemv(m) {
-            self.launch_gemv(&dev, &plan, &act, &out)?;
-        } else {
-            self.launch_gemm(&dev, &plan, m, &act, &out)?;
-        }
-        self.launch_hadamard_out(&dev, &out, m, plan.n)?;
+        self.run_proj(&dev, &plan, m, &act, &act, &out)?;
         let mut y = vec![0.0f32; m * plan.n];
         let yb = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), y.len() * 4) };
         Backend::dtoh(&*self.gpu, &out, 0, yb)?;
         Ok(y)
+    }
+
+    fn forward_dense(
+        &self,
+        key: &str,
+        k: usize,
+        n: usize,
+        w: &DenseWeight,
+        x: &[f32],
+        m: usize,
+    ) -> Result<Vec<f32>> {
+        Self::validate_dense(key, k, n, w, x, m)?;
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        let dev = self.device_dense(key, k, n, w)?;
+        if m > 65535 {
+            bail!("{key}: batch rows {m} exceed the dense GEMM grid limit 65535");
+        }
+        let in_bytes = m.checked_mul(k).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("{key}: activation size overflow"))?;
+        let out_bytes = m.checked_mul(n).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow::anyhow!("{key}: output size overflow"))?;
+        let xb_dev = Backend::alloc(&*self.gpu, in_bytes)?;
+        let yb_dev = Backend::alloc(&*self.gpu, out_bytes)?;
+        let xb = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), in_bytes) };
+        Backend::htod(&*self.gpu, xb, &xb_dev, 0)?;
+        self.launch_dense(&dev, k, n, w.dtype_code(), m, &xb_dev, &yb_dev)?;
+        let mut y = vec![0.0f32; m * n];
+        let yb = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), out_bytes) };
+        Backend::dtoh(&*self.gpu, &yb_dev, 0, yb)?;
+        Ok(y)
+    }
+
+    fn forward_swiglu(
+        &self,
+        gate: &Exl3Linear,
+        up: &Exl3Linear,
+        down: &Exl3Linear,
+        x: &[f32],
+    ) -> Result<Vec<f32>> {
+        // Validate the fused dimensions before touching the device so a mismatched expert fails clearly.
+        if up.k != gate.k || up.n != gate.n {
+            bail!(
+                "fused SwiGLU: gate {}x{} and up {}x{} must have the same shape",
+                gate.n, gate.k, up.n, up.k
+            );
+        }
+        if down.k != gate.n {
+            bail!(
+                "fused SwiGLU: down input {} does not match gate/up output {} ({})",
+                down.k, gate.n, down.key
+            );
+        }
+        if x.len() != gate.k {
+            bail!("fused SwiGLU: x has {} values, expected {}", x.len(), gate.k);
+        }
+        let (g_dev, g_plan) = self.projected_one(gate)?;
+        let (u_dev, u_plan) = self.projected_one(up)?;
+        let (d_dev, d_plan) = self.projected_one(down)?;
+        let k = gate.k;
+        let n = gate.n;
+        let kn = d_plan.n;
+        let in_bytes = k.checked_mul(4).ok_or_else(|| anyhow::anyhow!("fused SwiGLU: k size overflow"))?;
+        let mid_bytes = n.checked_mul(4).ok_or_else(|| anyhow::anyhow!("fused SwiGLU: intermediate size overflow"))?;
+        let out_bytes = kn.checked_mul(4).ok_or_else(|| anyhow::anyhow!("fused SwiGLU: output size overflow"))?;
+        let x_dev = Backend::alloc(&*self.gpu, in_bytes)?;
+        let scratch = Backend::alloc(&*self.gpu, in_bytes)?;
+        let g_buf = Backend::alloc(&*self.gpu, mid_bytes)?;
+        let u_buf = Backend::alloc(&*self.gpu, mid_bytes)?;
+        let act_buf = Backend::alloc(&*self.gpu, mid_bytes)?;
+        let d_scratch = Backend::alloc(&*self.gpu, mid_bytes)?;
+        let y_buf = Backend::alloc(&*self.gpu, out_bytes)?;
+        let xb = unsafe { std::slice::from_raw_parts(x.as_ptr().cast::<u8>(), in_bytes) };
+        Backend::htod(&*self.gpu, xb, &x_dev, 0)?;
+        // gate(x) and up(x) share the uploaded input; each projection rotates its own copy into `scratch`.
+        self.run_proj(&g_dev, &g_plan, 1, &x_dev, &scratch, &g_buf)?;
+        self.run_proj(&u_dev, &u_plan, 1, &x_dev, &scratch, &u_buf)?;
+        self.launch_swiglu(&g_buf, &u_buf, &act_buf, n)?;
+        self.run_proj(&d_dev, &d_plan, 1, &act_buf, &d_scratch, &y_buf)?;
+        let mut y = vec![0.0f32; kn];
+        let yb = unsafe { std::slice::from_raw_parts_mut(y.as_mut_ptr().cast::<u8>(), out_bytes) };
+        Backend::dtoh(&*self.gpu, &y_buf, 0, yb)?;
+        Ok(y)
+    }
+
+    fn pin_linear(&self, linear: &Exl3Linear) -> Result<()> {
+        self.pin_linear_impl(linear)
+    }
+
+    fn pin_dense(&self, key: &str, k: usize, n: usize, w: &DenseWeight) -> Result<()> {
+        Self::validate_dense(key, k, n, w, &[], 0)?;
+        let key = WeightKey::Dense(Self::dense_key(key, k, n, w));
+        let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
+        self.cache_dense_locked(&mut cache, key, k, n, w, true)?;
+        Ok(())
+    }
+
+    fn stats(&self) -> Option<BackendStats> {
+        let cache = self.cache.lock().ok()?;
+        let mut cached_modules = 0usize;
+        let mut cached_dense = 0usize;
+        for entry in cache.entries.values() {
+            match entry.value {
+                DeviceWeight::Linear(_) => cached_modules += 1,
+                DeviceWeight::Dense(_) => cached_dense += 1,
+            }
+        }
+        Some(BackendStats {
+            resident_bytes: self.device_bytes.load(Ordering::Relaxed),
+            budget_bytes: cache.budget_bytes(),
+            pinned_bytes: cache.pinned_bytes(),
+            cached_modules,
+            cached_dense,
+            hits: self.counters.hits.load(Ordering::Relaxed),
+            misses: self.counters.misses.load(Ordering::Relaxed),
+            upload_bytes: self.counters.upload_bytes.load(Ordering::Relaxed),
+            evictions: self.counters.evictions.load(Ordering::Relaxed),
+        })
     }
 }
 
@@ -544,7 +1017,10 @@ mod tests {
         assert_eq!(vals.len(), 256);
         assert_eq!(vals.as_slice(), &inv);
         assert!(src.contains(&format!("EXL3_INV_SQRT_128_F {}f", INV_SQRT_128_EXACT)));
-        for name in ["exl3_gemv", "exl3_gemm", "exl3_hadamard_in", "exl3_hadamard_out"] {
+        for name in [
+            "exl3_gemv", "exl3_gemm", "exl3_hadamard_in", "exl3_hadamard_out",
+            "exl3_swiglu", "exl3_dense_gemv", "exl3_dense_gemm",
+        ] {
             assert!(src.contains(name), "missing kernel {name}");
         }
         // The core kernel module's launchable list is untouched by the dedicated EXL3 module.
@@ -556,6 +1032,8 @@ mod tests {
         if !nvrtc::present() { return; }
         let src = source();
         nvrtc::cubin(&src, "sm_80").expect("EXL3 CUDA kernels must compile with NVRTC for sm_80");
+        // sm_75 is the oldest supported CUDA target (GTX 1660 class cards); keep the dense/SwiGLU kernels portable.
+        nvrtc::cubin(&src, "sm_75").expect("EXL3 CUDA kernels must compile with NVRTC for sm_75");
     }
 
     #[test]
@@ -568,7 +1046,7 @@ mod tests {
 
     #[test]
     fn lru_eviction_orders_by_recency_and_allows_oversized_entry() {
-        let entries = vec![("a", 100usize, 1u64), ("b", 200, 2), ("c", 300, 3)];
+        let entries = vec![("a", 100usize, 1u64, false), ("b", 200, 2, false), ("c", 300, 3, false)];
         // Fits exactly: no eviction.
         assert!(plan_evictions(&entries, 0, 600).is_empty());
         assert!(plan_evictions(&entries, 100, 700).is_empty());
@@ -577,16 +1055,32 @@ mod tests {
         // A single module larger than the budget evicts everything else but still uploads.
         assert_eq!(plan_evictions(&entries, 1000, 256), vec!["a", "b", "c"]);
         // Saturating arithmetic on huge values does not panic or wrap into fitting.
-        let huge = vec![("x", usize::MAX, 1u64)];
+        let huge = vec![("x", usize::MAX, 1u64, false)];
         assert_eq!(plan_evictions(&huge, 1, 100), vec!["x"]);
+    }
+
+    #[test]
+    fn pinned_entries_are_never_evicted_and_do_not_hide_oversized_uploads() {
+        // "hot" is pinned and oldest; "cold" is unpinned and newer. The planner must skip the pinned entry.
+        let entries = vec![("hot", 100usize, 1u64, true), ("cold", 200, 2, false)];
+        // Used 300, incoming 0, budget 300: fits.
+        assert!(plan_evictions(&entries, 0, 300).is_empty());
+        // Need to shed 100: only "cold" is evictable, so it goes even though that frees more than needed.
+        assert_eq!(plan_evictions(&entries, 150, 300), vec!["cold"]);
+        // Pinned entries over budget: no victim, upload still allowed.
+        let all_pinned = vec![("a", 100usize, 1u64, true), ("b", 200, 2, true)];
+        assert!(plan_evictions(&all_pinned, 50, 100).is_empty());
+        // Mixed: pinned bytes alone exceed the budget, so every unpinned entry is evicted.
+        let mixed = vec![("hot", 500usize, 1u64, true), ("cold1", 50, 2, false), ("cold2", 50, 3, false)];
+        assert_eq!(plan_evictions(&mixed, 10, 100), vec!["cold1", "cold2"]);
     }
 
     #[test]
     fn lru_cache_hit_refreshes_recency() {
         let mut cache = LruCache::new(300);
-        cache.insert("a", 1, 100);
-        cache.insert("b", 2, 100);
-        cache.insert("c", 3, 100);
+        cache.insert("a", 1, 100, false);
+        cache.insert("b", 2, 100, false);
+        cache.insert("c", 3, 100, false);
         assert_eq!(cache.bytes(), 300);
         // Hit on "a" moves it to most-recently-used; "b" becomes the LRU victim.
         assert_eq!(cache.get(&"a"), Some(&1));
@@ -602,9 +1096,9 @@ mod tests {
     #[test]
     fn lru_cache_budget_update_applies_on_next_upload() {
         let mut cache = LruCache::new(1000);
-        cache.insert("a", 1, 100);
-        cache.insert("b", 2, 100);
-        cache.insert("c", 3, 100);
+        cache.insert("a", 1, 100, false);
+        cache.insert("b", 2, 100, false);
+        cache.insert("c", 3, 100, false);
         assert_eq!(cache.budget_bytes(), 1000);
         cache.set_budget_bytes(200);
         assert_eq!(cache.budget_bytes(), 200);
@@ -620,6 +1114,84 @@ mod tests {
     }
 
     #[test]
+    fn lru_cache_pinning_keeps_hot_entries_through_budget_pressure() {
+        let mut cache = LruCache::new(300);
+        cache.insert("expert", 1, 200, false);
+        // Pin a hot module that was uploaded as an ordinary entry: it must stay resident and count as pinned.
+        cache.insert("hot", 2, 100, false);
+        assert_eq!(cache.pinned_bytes(), 0);
+        assert_eq!(cache.pin_if_fits(&"hot"), Some(true));
+        assert_eq!(cache.pinned_bytes(), 100);
+        assert_eq!(cache.pin_if_fits(&"missing"), None);
+        // Incoming 200 under a 300-byte budget: only the unpinned expert can go.
+        let evicted = cache.evict_for(200);
+        assert_eq!(evicted, vec![1]);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.bytes(), 100);
+        assert_eq!(cache.get(&"hot"), Some(&2));
+        // Inserting a pinned entry never evicts another pinned entry, even over budget.
+        cache.insert("hot2", 3, 500, true);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.pinned_bytes(), 600);
+        assert_eq!(cache.bytes(), 600);
+        assert!(cache.evict_for(0).is_empty());
+        assert_eq!(cache.count_pinned(), 2);
+    }
+
+    #[test]
+    fn pin_admission_only_pins_while_the_pinned_set_fits_the_budget() {
+        assert!(admit_pin(0, 100, 100));
+        assert!(admit_pin(100, 100, 200));
+        assert!(!admit_pin(100, 101, 200));
+        assert!(!admit_pin(0, 1, 0));
+        assert!(!admit_pin(usize::MAX, 1, 100), "saturating arithmetic must not wrap into fitting");
+
+        let mut cache = LruCache::new(250);
+        cache.insert("a", 1, 100, false);
+        cache.insert("b", 2, 100, false);
+        cache.insert("c", 3, 100, false);
+        assert_eq!(cache.pin_if_fits(&"a"), Some(true));
+        assert_eq!(cache.pin_if_fits(&"b"), Some(true));
+        // 200 pinned bytes leave 50 of the 250-byte budget, not enough for "c": pinning is refused, the entry
+        // stays unpinned, and the next upload evicts it instead of overcommitting the pinned set.
+        assert_eq!(cache.pin_if_fits(&"c"), Some(false));
+        assert_eq!(cache.pinned_bytes(), 200);
+        assert_eq!(cache.evict_for(100), vec![3]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.pinned_bytes(), 200);
+    }
+
+    #[test]
+    fn auto_budget_leaves_a_reserve_but_never_holds_back_more_than_a_quarter() {
+        let gib = 1usize << 30;
+        // 8 GiB free, 512 MiB reserve: budget is 7.5 GiB.
+        assert_eq!(auto_budget_from_free(8 * gib, 512 << 20), 8 * gib - (512 << 20));
+        // 1 GiB free: the reserve is capped at a quarter of free memory.
+        assert_eq!(auto_budget_from_free(gib, 512 << 20), gib - (gib / 4));
+        // Zero reserve means the whole free amount is the budget; zero free yields zero.
+        assert_eq!(auto_budget_from_free(gib, 0), gib);
+        assert_eq!(auto_budget_from_free(0, 512 << 20), 0);
+    }
+
+    #[test]
+    fn dense_key_tracks_shape_dtype_and_content_sample() {
+        let a = DenseWeight::F16(vec![0x3c00, 0x4000, 0x4200, 0x4400]);
+        let b = DenseWeight::BF16(vec![0x3c00, 0x4000, 0x4200, 0x4400]);
+        let k1 = Exl3CudaBackend::dense_key("w", 2, 2, &a);
+        let k2 = Exl3CudaBackend::dense_key("w", 2, 2, &a);
+        assert_eq!(k1, k2);
+        let k3 = Exl3CudaBackend::dense_key("w", 2, 2, &b);
+        assert_ne!(k1.dtype, k3.dtype);
+        assert_ne!(k1, k3, "different dtype or pointer must not collide");
+        let k4 = Exl3CudaBackend::dense_key("w", 1, 4, &a);
+        assert_ne!(k1, k4, "shape is part of the key");
+        let mut c = a.clone();
+        if let DenseWeight::F16(v) = &mut c { v[2] = 0x7c00; }
+        let k5 = Exl3CudaBackend::dense_key("w", 2, 2, &c);
+        assert_ne!(k1.sample, k5.sample);
+    }
+
+    #[test]
     fn default_cache_budget_parses_positive_mib_only() {
         assert_eq!(cache_budget_from_mb_str(None), DEFAULT_CACHE_BUDGET_BYTES);
         assert_eq!(cache_budget_from_mb_str(Some("")), DEFAULT_CACHE_BUDGET_BYTES);
@@ -628,5 +1200,9 @@ mod tests {
         assert_eq!(cache_budget_from_mb_str(Some("nope")), DEFAULT_CACHE_BUDGET_BYTES);
         assert_eq!(cache_budget_from_mb_str(Some("64")), 64 << 20);
         assert_eq!(cache_budget_from_mb_str(Some(" 7 ")), 7 << 20);
+        // The reserve env uses the same positive-MiB parser and falls back to the 512 MiB default.
+        assert_eq!(reserve_bytes_from_mb_str(None), DEFAULT_RESERVE_BYTES);
+        assert_eq!(reserve_bytes_from_mb_str(Some("0")), DEFAULT_RESERVE_BYTES);
+        assert_eq!(reserve_bytes_from_mb_str(Some("256")), 256 << 20);
     }
 }
