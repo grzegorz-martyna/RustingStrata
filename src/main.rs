@@ -180,7 +180,7 @@ struct Engine {
     /// Repeats up to this many tokens long are free.
     #[arg(long, default_value_t = 2)]
     dry_allowed_length: usize,
-    /// Random seed for sampling [default: from the clock].
+    /// Random seed for sampling [default: from the clock]; `bench` records 42 when unset.
     #[arg(long)]
     seed: Option<u64>,
     /// `serve`: ignore the sampling fields of requests (temperature, top_k, top_p, min_p, the penalties, DRY), so the
@@ -254,16 +254,20 @@ struct Engine {
     /// NemoChonk Nano reads it too.
     #[arg(long, value_parser = parse_effort)]
     reasoning_effort: Option<String>,
-    /// KV cache format (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), or q2 (2-bit affine,
-    /// 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16). A "K-V" pair like f16-q8 sets the two
-    /// cache types independently.
+    /// KV cache format. Legacy (GPU): f16, q8 (q8_0, half KV memory), q4 (q4_0, quarter KV memory), q2 (2-bit
+    /// affine, 5.3x smaller KV memory for 512k-1M ctx; numerics differ from f16), q5, turbo4/3/2, or a "K-V" pair
+    /// like f16-q8. KVarN presets (`kvarn4v2`, `kvarn_ref`, ...) and specs (`kvarn_k4v2_g64`) work through the same
+    /// flags on the CPU reference KV path (omit `--gpu`); GPU KV paths reject them for now. EXL3 Qwen4 selects its
+    /// KVarN spec with STRATA_EXL3_KVARN.
     #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
     kv: String,
-    /// K cache type; overrides the K half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// K cache type; overrides the K half of `--kv`. Legacy (GPU): f16, q8, q5, q4, q2, turbo4/3/2. KVarN name:
+    /// CPU reference KV path only (`--kv kvarn4 --v kvarn2`).
+    #[arg(long, value_parser = parse_kv_side)]
     k: Option<String>,
-    /// V cache type; overrides the V half of `--kv`. Supported: f16, q8, q4, q2, turbo4, turbo3, turbo2.
-    #[arg(long, value_parser = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// V cache type; overrides the V half of `--kv`. Legacy (GPU): f16, q8, q5, q4, q2, turbo4/3/2. KVarN name:
+    /// CPU reference KV path only (`--kv kvarn4 --v kvarn2`).
+    #[arg(long, value_parser = parse_kv_side)]
     v: Option<String>,
     /// KV cache in host RAM: `all` for every attention layer, or N for the layers from block N on (counted from 0).
     /// The VRAM it frees holds expert slots (docs/USAGE.md, "KV cache in host RAM"). Overrides `STRATA_KV_HOST`.
@@ -277,7 +281,8 @@ struct Engine {
     #[arg(long, default_value = "0", value_delimiter = ',')]
     device: Vec<usize>,
     /// Share of the layers per device of a `--device 0,1` split, in `--device` order (such as 30,70 to give a card
-    /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM].
+    /// on a slow PCIe link fewer layers) [default: in proportion to free VRAM]. Ignored by `calibrate`, which always
+    /// uses the free-VRAM split.
     #[arg(long)]
     split: Option<String>,
     /// Run the first layers on RustingStrata workers at HOST:PORT (see docs/RPC.md).
@@ -310,9 +315,25 @@ struct Engine {
 
 /// Resolve the independent K and V cache types. `--kv` supplies both unless `--k`/`--v` override a half.
 fn parse_kv_arg(s: &str) -> Result<String, String> {
+    use rusting_strata::kvarn::{args, spec};
+    if args::is_kvarn_name(s) {
+        return args::side_spec(s).map(|_| s.to_string()).map_err(|e| e.to_string());
+    }
     let valid = |x: &str| matches!(x, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2" | "4" | "3" | "2");
     if valid(s) || s.split_once('-').is_some_and(|(a, b)| valid(a) && valid(b)) { Ok(s.to_string()) }
-    else { Err(format!("unsupported --kv {s} (f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8)")) }
+    else { Err(format!("unsupported --kv {s}: use a KVarN preset ({}) or spec (kvarn4v2, kvarn_k4v2_g64), or legacy f16, q8, q5, q4, q2, turbo4/3/2 or a pair like f16-q8", spec::names().join(", "))) }
+}
+
+/// One side of `--kv`: the legacy names or any valid KVarN preset/spec.
+fn parse_kv_side(s: &str) -> Result<String, String> {
+    use rusting_strata::kvarn::{args, spec};
+    const LEGACY: [&str; 8] = ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2"];
+    if LEGACY.contains(&s) { return Ok(s.to_string()); }
+    match args::side_spec(s) {
+        Ok(Some(_)) => Ok(s.to_string()),
+        Ok(None) => Err(format!("unsupported KV type {s}: use {} or a KVarN preset ({}) or spec (kvarn4v2, kvarn_k4v2_g64)", LEGACY.join(", "), spec::names().join(", "))),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn parse_kv_host(s: &str) -> Result<String, String> {
@@ -345,11 +366,14 @@ mod kv_host_tests {
 }
 
 fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(String, String)> {
+    use rusting_strata::kvarn::args;
     let valid = |s: &str| matches!(s, "f16" | "q8" | "q5" | "q4" | "q2" | "turbo4" | "turbo3" | "turbo2");
     fn canon(s: &str) -> &str { match s { "4" => "turbo4", "3" => "turbo3", "2" => "turbo2", other => other } }
-    let base = match kv {
-        // "a-b" is a K/V pair, validated side by side below: "f16-q8", the legacy "turbo4-3" (short V names).
-        s => match s.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(s), canon(s)) },
+    // A single KVarN name is never a legacy "K-V" pair, even when the explicit form carries `-` separators.
+    let base = if args::is_kvarn_name(kv) {
+        (kv, kv)
+    } else {
+        match kv.split_once('-') { Some((a, b)) => (canon(a), canon(b)), None => (canon(kv), canon(kv)) }
     };
     let (k, v) = match (k, v) {
         (None, None) => base,
@@ -357,6 +381,10 @@ fn effective_kv(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<(S
         (None, Some(v)) => (base.0, v),
         (Some(k), Some(v)) => (k, v),
     };
+    if let Some(spec) = args::resolve_sides(k, v)? {
+        let name = spec.canonical_name();
+        return Ok((name.clone(), name));
+    }
     anyhow::ensure!(valid(k) && valid(v), "unsupported KV combination K={k}, V={v}");
     Ok((k.to_string(), v.to_string()))
 }
@@ -380,14 +408,23 @@ fn set_kv_env_for(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<
     Ok(())
 }
 
+/// Calibrate measures GPU runs only, so it refuses a KVarN `--kv`/`--k`/`--v` before publishing or spawning.
+fn reject_kvarn_for_calibrate(kv: &str, k: Option<&str>, v: Option<&str>) -> anyhow::Result<()> {
+    let (k, v) = effective_kv(kv, k, v)?;
+    anyhow::ensure!(
+        !rusting_strata::kvarn::args::is_kvarn_name(&k) && !rusting_strata::kvarn::args::is_kvarn_name(&v),
+        "calibrate measures GPU runs and does not support KVarN KV yet: use a legacy --kv/--k/--v format (f16, q8, q5, q4, q2, turbo4/3/2)");
+    Ok(())
+}
+
 /// Flags of the other commands that `calibrate` hands to every measurement, so it tunes the run that is used later.
 #[derive(clap::Args, Clone, Debug, Default)]
 struct CalibSetup {
-    /// K cache type, as `--k` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// K cache type, as `--k` of the other commands (legacy formats; `calibrate` rejects KVarN).
+    #[arg(long, value_parser = parse_kv_side)]
     k: Option<String>,
-    /// V cache type, as `--v` of the other commands.
-    #[arg(long, value_parser = ["f16", "q8", "q4", "q5", "q2", "turbo4", "turbo3", "turbo2"])]
+    /// V cache type, as `--v` of the other commands (legacy formats; `calibrate` rejects KVarN).
+    #[arg(long, value_parser = parse_kv_side)]
     v: Option<String>,
     /// Place the KV cache in host RAM for all layers or from block N on.
     #[arg(long, value_name = "all|N", value_parser = parse_kv_host)]
@@ -2020,6 +2057,11 @@ impl Engine {
     }
 
     fn load_inference_model<'a>(&self, g: &'a Gguf, aux: Option<&'a Gguf>) -> anyhow::Result<Model<'a>> {
+        // Publish the CLI KV selection before the model opens: the CPU KVarN path reads `STRATA_KV_K`/`STRATA_KV_V`.
+        // Default flags leave a `STRATA_KV*` set outside the CLI alone.
+        if self.kv != "f16" || self.k.is_some() || self.v.is_some() {
+            set_kv_env_for(&self.kv, self.k.as_deref(), self.v.as_deref())?;
+        }
         Model::load_with_matvec(g, aux, &self.lora_specs(), self.fast_cpu && !self.gpu)
     }
 
@@ -2386,15 +2428,15 @@ enum Cmd {
         /// GPU index, or several separated by commas (such as 0,1) to calibrate the layer split over those GPUs.
         #[arg(long, default_value = "0", value_delimiter = ',')]
         device: Vec<usize>,
-        /// Share of the layers per device, as `--split` of the other commands: calibrate with this split and do not
-        /// measure others.
+        /// Ignored: `calibrate` always measures the free-VRAM layer split over `--device` (a note says so when set).
         #[arg(long)]
         split: Option<String>,
         /// Accepted for consistency with the other commands; calibration always uses the base model.
         #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
         lora: Vec<String>,
-        /// KV cache format to calibrate with (q8/q4/q2 leave more VRAM for experts), as `--kv` of the runs that use it.
-        #[arg(long, default_value = "f16", value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"])]
+        /// KV cache format to calibrate with (q8/q4/q2 leave more VRAM for experts), as `--kv` of the runs that use
+        /// it. Legacy formats only: calibrate measures GPU runs and rejects KVarN.
+        #[arg(long, default_value = "f16", value_parser = parse_kv_arg)]
         kv: String,
         #[command(flatten)]
         setup: CalibSetup,
@@ -2597,7 +2639,7 @@ enum CalibrateSub {
         ctx: usize,
         #[arg(long, value_delimiter = ',')]
         vram_margin: Vec<String>,
-        #[arg(long, value_parser = ["f16", "q8", "q4", "q2", "turbo4", "turbo4-3", "turbo4-2", "turbo3", "turbo2", "turbo3-2"], default_value = "f16")]
+        #[arg(long, value_parser = parse_kv_arg, default_value = "f16")]
         kv: String,
         #[command(flatten)]
         setup: CalibSetup,
@@ -3550,6 +3592,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                          dry_run, timeout, minutes, out, sub } => {
             let interval = configured_status_interval(status_interval, std::env::var("STRATA_STATUS_INTERVAL").ok().as_deref(), pretty)?;
             term::live(false, interval, pretty, graph);
+            reject_kvarn_for_calibrate(&kv, setup.k.as_deref(), setup.v.as_deref())?;
             set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;  // read by Gpu::new and Vk::new; expands turbo pair aliases
             anyhow::ensure!(PRESET.get().is_none() || !model.as_ref().is_some_and(|m| m.is_dir()), "--preset holds the tuning of one model: give --model a file, not a folder");
             if !lora.is_empty() { say!("note: --lora is ignored by calibrate; calibration uses the base model"); }
@@ -3557,6 +3600,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
 
             if let Some(CalibrateSub::Spec { model, tasks, spec_types, draft_max, ngram_n, mtp, draft_model, backend,
                                              device, ctx, vram_margin, kv, setup, pp, tg, reps, samples, seed, out, dry_run }) = sub {
+                reject_kvarn_for_calibrate(&kv, setup.k.as_deref(), setup.v.as_deref())?;
                 set_kv_env_for(&kv, setup.k.as_deref(), setup.v.as_deref())?;
                 let mut s = CalibSettings::new(model);
                 s.extra = setup.args();
@@ -5352,7 +5396,8 @@ fn own_chunk_with(arch: &str, var: impl Fn(&str) -> Option<usize>) -> usize {
 /// The chunk a user gets without a calibration file. `None`: the engine prefills one token at a time and reads no
 /// chunk at all, so there is no chunk to search and none to write.
 fn arch_default_chunk(arch: &str) -> Option<usize> {
-    if arch == "gemma4" || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH { Some(256) }
+    if arch == "gemma4" || arch == rusting_strata::nemochonk::ARCH || arch == rusting_strata::muse_glimmer::ARCH
+        || arch == rusting_strata::raon::ARCH { Some(256) }
     else if arch == "glm5-next" { Some(512) }
     else if arch == rusting_strata::hy4::ARCH || arch == rusting_strata::kolibri::ARCH || arch == rusting_strata::gigachat4::ARCH { Some(1024) }
     else if rusting_strata::inkling2::is_arch(arch) { Some(256) }  // its GPU prefill clamps to 256
@@ -9497,7 +9542,8 @@ mod calibrate_cli_tests {
     fn the_baseline_chunk_is_each_engines_own_default() {
         let s = CalibSettings::new(PathBuf::from("m.gguf"));
         for (arch, want) in [("gemma4", 256), ("glm5-next", 512), ("hy_v4_flash", 1024), ("kolibri1", 1024), ("gigachat4", 1024),
-                             ("inkling2_loop", 256), ("inkling2", 256), ("nemochonk", 256), ("qwen35moe", 4096)] {
+                             ("inkling2_loop", 256), ("inkling2", 256), ("nemochonk", 256), ("muse-glimmer", 256),
+                             ("raon1", 256), ("qwen35moe", 4096)] {
             let space = build_space(arch, &s, true);
             let base = baseline_knobs(&space, arch);
             assert_eq!(base.i("chunk"), Some(want), "{arch}");
@@ -9612,10 +9658,96 @@ mod calibrate_cli_tests {
 
 #[cfg(test)]
 mod kv_type_tests {
-    use super::effective_kv;
+    use super::{effective_kv, parse_kv_arg, parse_kv_side};
+    use clap::Parser;
 
     fn pair(kv: &str, k: Option<&str>, v: Option<&str>) -> (String, String) {
         effective_kv(kv, k, v).unwrap()
+    }
+
+    #[test]
+    fn kvarn_names_parse_at_the_cli_boundary() {
+        for s in ["kvarn4v2", "kvarn_k4v2_g64", "kvarn_ref", "kvarn4", "kvarn-k4v2"] {
+            assert_eq!(parse_kv_arg(s), Ok(s.to_string()));
+        }
+        for s in ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2", "4", "3", "2", "f16-q8", "turbo4-3"] {
+            assert_eq!(parse_kv_arg(s), Ok(s.to_string()));
+        }
+        for s in ["kvarn9", "kvarnfoo", "kvarn_k7v2_g64", "bogus", "f16-bogus", "kvarn4v2-q8"] {
+            assert!(parse_kv_arg(s).is_err(), "{s}");
+        }
+        let e = parse_kv_arg("kvarn9").unwrap_err();
+        assert!(e.contains("KVarN") && e.contains("kvarn4v2"), "{e}");
+        let e = parse_kv_arg("bogus").unwrap_err();
+        assert!(e.contains("KVarN") && e.contains("f16"), "{e}");
+    }
+
+    #[test]
+    fn kvarn_presets_and_sides_resolve() {
+        assert_eq!(pair("kvarn4v2", None, None), ("kvarn4v2".into(), "kvarn4v2".into()));
+        assert_eq!(pair("kvarn4", None, Some("kvarn2")), ("kvarn4v2".into(), "kvarn4v2".into()));
+        assert_eq!(pair("kvarn4", None, Some("kvarn2v4")), ("kvarn4".into(), "kvarn4".into()));
+        assert_eq!(pair("kvarn_k4v2_g64", None, None), ("kvarn4v2_g64".into(), "kvarn4v2_g64".into()));
+        assert_eq!(pair("kvarn_ref", None, None), ("kvarn_ref".into(), "kvarn_ref".into()));
+        // A single KVarN name containing `-` is not a legacy K-V pair.
+        assert_eq!(pair("kvarn-k4v2", None, None), ("kvarn4v2".into(), "kvarn4v2".into()));
+    }
+
+    #[test]
+    fn kvarn_and_legacy_sides_do_not_mix() {
+        assert!(effective_kv("f16", Some("kvarn4v2"), None).is_err());
+        assert!(effective_kv("f16", None, Some("kvarn4v2")).is_err());
+        let e = effective_kv("f16", Some("kvarn4v2"), None).unwrap_err().to_string();
+        assert!(e.contains("both K and V"), "{e}");
+        assert!(effective_kv("kvarn4", None, Some("kvarn4v2_g64")).is_err(), "group mismatch");
+        assert!(effective_kv("kvarn9", None, None).is_err());
+        assert!(effective_kv("kvarnfoo", None, None).is_err());
+    }
+
+    #[test]
+    fn kvarn_selection_publishes_kv_env() {
+        let keys = ["STRATA_KV_K", "STRATA_KV_V", "STRATA_KV", "STRATA_KV_Q8"];
+        let saved: Vec<_> = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        super::set_kv_env_for("kvarn4v2", None, None).unwrap();
+        for key in ["STRATA_KV_K", "STRATA_KV_V", "STRATA_KV"] {
+            assert_eq!(std::env::var(key).as_deref(), Ok("kvarn4v2"), "{key}");
+        }
+        assert!(std::env::var_os("STRATA_KV_Q8").is_none());
+        for (key, val) in saved {
+            unsafe { match val { Some(v) => std::env::set_var(key, v), None => std::env::remove_var(key) } }
+        }
+    }
+
+    #[test]
+    fn k_and_v_sides_accept_legacy_and_kvarn_names() {
+        for s in ["f16", "q8", "q5", "q4", "q2", "turbo4", "turbo3", "turbo2", "kvarn4v2", "kvarn_k4v2_g64", "kvarn_ref", "kvarn4"] {
+            assert_eq!(parse_kv_side(s), Ok(s.to_string()), "{s}");
+        }
+        for s in ["kvarn9", "kvarnfoo", "bogus", "4", "3", "2"] {
+            assert!(parse_kv_side(s).is_err(), "{s}");
+        }
+        let cli = super::Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--k", "kvarn4", "--v", "kvarn2"]).unwrap();
+        let Some(super::Cmd::Bench { engine, .. }) = cli.cmd else { panic!("expected bench") };
+        assert_eq!((engine.k.as_deref(), engine.v.as_deref()), (Some("kvarn4"), Some("kvarn2")));
+        let cli = super::Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--k", "kvarn4v2"]).unwrap();
+        let Some(super::Cmd::Bench { engine, .. }) = cli.cmd else { panic!("expected bench") };
+        assert_eq!(engine.k.as_deref(), Some("kvarn4v2"));
+        assert!(super::Cli::try_parse_from(["rustingstrata", "bench", "--model", "m.gguf", "--k", "kvarn9"]).is_err());
+    }
+
+    #[test]
+    fn calibrate_rejects_kvarn_but_keeps_legacy_formats() {
+        use super::reject_kvarn_for_calibrate;
+        assert!(reject_kvarn_for_calibrate("f16", None, None).is_ok());
+        assert!(reject_kvarn_for_calibrate("turbo4-3", Some("q8"), Some("f16")).is_ok());
+        for (kv, k, v) in [("kvarn4v2", None, None), ("kvarn4", None, Some("kvarn2"))] {
+            let e = reject_kvarn_for_calibrate(kv, k, v).unwrap_err().to_string();
+            assert!(e.contains("KVarN") && e.contains("calibrate"), "{e}");
+        }
+        assert!(reject_kvarn_for_calibrate("f16", Some("kvarn4v2"), None).is_err());
+        let cli = super::Cli::try_parse_from(["rustingstrata", "calibrate", "--model", "m.gguf", "--kv", "kvarn4v2"]).unwrap();
+        let Some(super::Cmd::Calibrate { kv, setup, .. }) = cli.cmd else { panic!("expected calibrate") };
+        assert!(reject_kvarn_for_calibrate(&kv, setup.k.as_deref(), setup.v.as_deref()).is_err());
     }
 
     #[test]

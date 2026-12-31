@@ -40,6 +40,20 @@ impl KvarnSpec {
         bits == 0 || VALID_BITS.contains(&bits)
     }
 
+    /// Name that `parse` maps back to the same bits, group and tag: a shipped preset's name when one matches,
+    /// `kvarn_ref` for the reference fallback, else the explicit `kvarn<k>v<v>[_g64]` spelling.
+    pub fn canonical_name(self) -> String {
+        if self.is_reference() {
+            return "kvarn_ref".to_string();
+        }
+        for &(name, k, v, g) in PRESETS {
+            if k != 0 && (k, v, g) == (self.k_bits, self.v_bits, self.group) {
+                return name.to_string();
+            }
+        }
+        format!("kvarn{}v{}{}", self.k_bits, self.v_bits, if self.group == KVAR_N_GROUP_SMALL { "_g64" } else { "" })
+    }
+
     /// Tag for a (k, v, group) triple. Reference is 0; everything else is deterministic so tagged tiles
     /// survive restarts and mix freely in one pool report.
     pub fn tag(k_bits: u8, v_bits: u8, group: usize) -> u16 {
@@ -227,4 +241,3 @@ mod tests {
         assert_eq!(KvarnSpec::geometry(96), None);
     }
 }
-

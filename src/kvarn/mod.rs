@@ -10,6 +10,7 @@
 //! - [`tile`]: record layout, bit packing, Sinkhorn variance normalization, quantize/dequantize, fp32 attention.
 //! - [`pool`]: ref-counted tiles, radix prefix routing, idle-cache LRU, MTP rollback, workspace accounting.
 
+pub mod args;
 pub mod pool;
 pub mod spec;
 pub mod tile;

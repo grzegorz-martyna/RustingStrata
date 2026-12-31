@@ -5,6 +5,7 @@ use crate::config::{DFlashConfig, Eagle3Config, LayerKind, ModelConfig};
 use crate::gguf::Gguf;
 use crate::ops;
 use crate::cpu_moe::{self, Q8K};
+use crate::kvarn::{args as kvarn_args, KvarnSpec, TilePool};
 
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 mod delta_avx2;
@@ -34,6 +35,8 @@ pub struct Lora {
 
 pub struct Model<'a> {
     pub cfg: ModelConfig,
+    /// KVarN KV cache selected for this process (`STRATA_KV_K`/`STRATA_KV_V`/`STRATA_KV`); `None` keeps the f32 KV.
+    pub kv_spec: Option<KvarnSpec>,
     pub w: Weights<'a>,
     pub loras: Vec<Lora>,
     pub draft_model: Option<Box<Model<'a>>>,
@@ -60,6 +63,20 @@ fn select_experts(p: &[f32], bias: Option<&[f32]>, k: usize, extra_scale: f32) -
     let mut scale = 1.0 / sum;
     if extra_scale != 0.0 { scale *= extra_scale; }
     top.into_iter().map(|e| (e, p[e] * scale)).collect()
+}
+
+/// Load-time check of a KVarN selection against the model's KV width (`n_head_kv * head_dim`). The spec must be
+/// valid and its geometry must cover that width; the error names the canonical `--kv` spec, the width and the
+/// supported widths.
+fn validate_kvarn_spec(kv_dim: usize, spec: KvarnSpec) -> anyhow::Result<()> {
+    spec.validate().map_err(|e| anyhow::anyhow!("KVarN --kv {}: {e}", spec.canonical_name()))?;
+    if spec.geometry_for(kv_dim).is_none() {
+        anyhow::bail!(
+            "KVarN --kv {} cannot cache kv_dim {kv_dim} (n_head_kv * head_dim); supported KV dims are 64, 128, 256, 512",
+            spec.canonical_name()
+        );
+    }
+    Ok(())
 }
 
 impl Model<'_> {
@@ -89,8 +106,20 @@ const QSA_POOL: usize = 4;
 pub enum LayerState {
     /// conv: last (ssm_conv - 1) inputs per channel, oldest first; s: dt_rank x head_v x head_k.
     Recurrent { conv: Vec<f32>, s: Vec<f32> },
-    /// k, v: pos x n_head_kv x head_dim; ik: pos x idx_head_dim raw QSA indexer keys (empty without an indexer).
-    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32> },
+    /// k, v: pos x n_head_kv x head_dim (empty when `kvarn` holds the cache); ik: pos x idx_head_dim raw QSA
+    /// indexer keys (empty without an indexer); kvarn: the KVarN cache of this layer, created on first attention when
+    /// the model selects KVarN (only for the trunk layers, never the nextn/MTP block).
+    Attn { k: Vec<f32>, v: Vec<f32>, ik: Vec<f32>, kvarn: Option<Box<KvarnKv>> },
+}
+
+/// KVarN CPU cache of one attention layer: sealed tile ids in token order and the token-major stage of the
+/// incomplete group. K/V rows are `[group, n_head_kv * head_dim]`. Public only because `LayerState::Attn` is public.
+pub struct KvarnKv {
+    spec: KvarnSpec,
+    pool: TilePool,
+    tiles: Vec<u32>,
+    stage_k: Vec<f32>,
+    stage_v: Vec<f32>,
 }
 
 pub struct State {
@@ -113,7 +142,7 @@ impl State {
                     conv: vec![0.0; (c.ssm_conv - 1) * channels],
                     s: vec![0.0; c.ssm_dt_rank * c.ssm_dv() * c.ssm_d_state],
                 },
-                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() },
+                LayerKind::Attn => LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new(), kvarn: None },
             })
             .collect();
         let ple = if c.n_embd_ple > 0 { PLE_HIST * c.hc_n * c.n_embd } else { 0 };
@@ -125,7 +154,7 @@ impl State {
 pub struct Mtp { pub kv: LayerState, pub pos: usize }
 
 impl Default for Mtp {
-    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new() }, pos: 0 } }
+    fn default() -> Mtp { Mtp { kv: LayerState::Attn { k: Vec::new(), v: Vec::new(), ik: Vec::new(), kvarn: None }, pos: 0 } }
 }
 
 impl<'a> Model<'a> {
@@ -229,14 +258,14 @@ impl<'a> Model<'a> {
                 let out = self.deltanet_mix_batch(il, &qkv, &z, &beta, &alpha, conv, s);
                 self.mm(&self.t(il, "ssm_out.weight"), &out, &OnceCell::new())
             }
-            LayerState::Attn { k, v, ik } => {
+            LayerState::Attn { k, v, ik, kvarn } => {
                 let sel = self.qsa_batch(il, hs, ik, pos, rope, &qh);
                 let qg = self.mm(&self.t(il, "attn_q.weight"), &hr, &qr);
                 let kraw = self.mm(&self.t(il, "attn_k.weight"), &hr, &qr);
                 let vv = self.mm(&self.t(il, "attn_v.weight"), &hr, &qr);
                 let mut out: Vec<_> = sel.into_iter().enumerate().map(|(t, cells)| {
                     let cells = cells.unwrap_or_else(|| self.cells(il, pos + t));
-                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, &cells, pos + t, rope[t])
+                    self.attn_mix(il, &qg[t], &kraw[t], &vv[t], k, v, kvarn, &cells, pos + t, rope[t])
                 }).collect();
                 if self.cfg.arch == "minicpm5_moe" {
                     for (y, gate) in out.iter_mut().zip(self.mm(&self.t(il, "attn_gate.weight"), &hr, &qr)) {
@@ -380,6 +409,8 @@ impl<'a> Model<'a> {
                 && ag.tensors.contains_key("token_embd.weight")
                 && ModelConfig::from_gguf(ag).is_ok()
         });
+        let kv_spec = kvarn_args::spec_from_env()?;
+        if let Some(spec) = kv_spec { validate_kvarn_spec(cfg.n_head_kv * cfg.head_dim, spec)?; }
         let mut w = Weights::new_with_aux(g, if is_standalone_draft { None } else { aux })?;
         // Tensor::scale is scalar. Ignoring a separate scale for each expert corrupts both CPU and GPU output.
         for file in std::iter::once(g).chain(w.aux_g) {
@@ -580,7 +611,7 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let mut m = Model { cfg, kv_spec, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -737,7 +768,7 @@ impl<'a> Model<'a> {
             ops::rms_norm(&branch, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
             let attn_out = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s: dstate } => self.deltanet(il, &h, conv, dstate),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, kv_pos, rope_pos),
+                LayerState::Attn { k, v, ik, kvarn } => self.attention(il, &h, k, v, ik, kvarn, kv_pos, rope_pos),
             };
             Self::mhc_merge(&mut r, &attn_out, &post, &mix, s);
             let (branch_f, post_f, mix_f) = self.mhc_route(il, "mhc_ffn", &r, s);
@@ -832,7 +863,7 @@ impl<'a> Model<'a> {
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
             let mix = match &mut st.layers[il] {
                 LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-                LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, st.pos, rope_pos),
+                LayerState::Attn { k, v, ik, kvarn } => self.attention(il, &h, k, v, ik, kvarn, st.pos, rope_pos),
             };
             Self::hc_write(&mut r, &mix, &inj);
             let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
@@ -1061,7 +1092,7 @@ impl<'a> Model<'a> {
         ops::rms_norm(x, &self.f(il, "attn_norm.weight"), c.eps, &mut h);
         let mix = match ls {
             LayerState::Recurrent { conv, s } => self.deltanet(il, &h, conv, s),
-            LayerState::Attn { k, v, ik } => self.attention(il, &h, k, v, ik, pos, rope_pos),
+            LayerState::Attn { k, v, ik, kvarn } => self.attention(il, &h, k, v, ik, kvarn, pos, rope_pos),
         };
         for (a, b) in x.iter_mut().zip(&mix) { *a += b; }
         ops::rms_norm(x, &self.f(il, "post_attention_norm.weight"), c.eps, &mut h);
@@ -1144,8 +1175,8 @@ impl<'a> Model<'a> {
         let proj = self.t(il, "nextn.eh_proj.weight");
         let mut r = self.project_streams(&proj, &e, &hn);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_attn_"));
-        let LayerState::Attn { k, v, ik } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
-        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, ms.pos, [ms.pos as i32; 4]), &inj);
+        let LayerState::Attn { k, v, ik, kvarn, .. } = &mut ms.kv else { unreachable!("the nextn block is an attention layer") };
+        Self::hc_write(&mut r, &self.attention(il, &h, k, v, ik, kvarn, ms.pos, [ms.pos as i32; 4]), &inj);
         let (h, inj) = self.hc_read(&r, &format!("blk.{il}.hc_ffn_"));
         Self::hc_write(&mut r, &self.moe(il, &h), &inj);
         ms.pos += 1;
@@ -1415,7 +1446,7 @@ impl<'a> Model<'a> {
         blocks.iter().flat_map(|b| b * QSA_POOL..(b + 1) * QSA_POOL).chain(nb * QSA_POOL..pos + 1).collect()
     }
 
-    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, pos: usize, rope_pos: [i32; 4])
+    fn attention(&self, il: usize, h: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, ik: &mut Vec<f32>, kv: &mut Option<Box<KvarnKv>>, pos: usize, rope_pos: [i32; 4])
         -> Vec<f32> {
         let cells = self.qsa(il, h, ik, pos, rope_pos).unwrap_or_else(|| self.cells(il, pos));
         let h = &*self.dense_rot(il, h);
@@ -1423,7 +1454,7 @@ impl<'a> Model<'a> {
         let qg = self.mv_cached(&self.t(il, "attn_q.weight"), h, &q);
         let kraw = self.mv_cached(&self.t(il, "attn_k.weight"), h, &q);
         let v = self.mv_cached(&self.t(il, "attn_v.weight"), h, &q);
-        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, &cells, pos, rope_pos);
+        let mut out = self.attn_mix(il, &qg, &kraw, &v, kc, vc, kv, &cells, pos, rope_pos);
         if self.cfg.arch == "minicpm5_moe" {
             for (v, g) in out.iter_mut().zip(self.mv_cached(&self.t(il, "attn_gate.weight"), h, &q)) { *v *= ops::sigmoid(g); }
         }
@@ -1438,7 +1469,9 @@ impl<'a> Model<'a> {
 
     /// The token's part of `attention` between its projections and `attn_output`: q/k norms and RoPE, the cache
     /// append, attention over `cells` and the output gate. Returns the input of `attn_output` before `dense_rot`.
-    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
+    /// With a KVarN cache the K/V rows `cells` reads are materialized from the sealed tiles (each referenced tile
+    /// dequantized once per call) and the stage; the f32 path appends to `kc`/`vc` unchanged.
+    fn attn_mix(&self, il: usize, qg: &[f32], kraw: &[f32], v: &[f32], kc: &mut Vec<f32>, vc: &mut Vec<f32>, kv: &mut Option<Box<KvarnKv>>, cells: &[usize], pos: usize, rope_pos: [i32; 4]) -> Vec<f32> {
         let c = &self.cfg;
         let use_rope = c.rope_layer.get(il).copied().unwrap_or(true);
         let sinks = if c.attn_sinks { self.f(il, "attn_sinks.weight") } else { Default::default() };
@@ -1459,8 +1492,67 @@ impl<'a> Model<'a> {
             else { kh.copy_from_slice(&kraw[i * hd..(i + 1) * hd]); }
             if use_rope { self.rope(kh, pos, rope_pos); }
         }
+        if let Some(spec) = self.kv_spec && il < c.n_layer {
+            // `Model::load` validated the spec against this width; a mismatch here is an internal invariant, not a
+            // recoverable error, so the cache operations below panic with the KVarN prefix rather than returning a
+            // wrong attention result.
+            let kv_dim = nkv * hd;
+            let kk = match kv {
+                Some(kk) => kk,
+                None => {
+                    let pool = TilePool::new(spec, kv_dim, 0)
+                        .unwrap_or_else(|e| panic!("KVarN KV cache: layer {il}: cannot create pool: {e}"));
+                    kv.insert(Box::new(KvarnKv { spec, pool, tiles: Vec::new(), stage_k: Vec::new(), stage_v: Vec::new() }))
+                }
+            };
+            assert_eq!(kk.spec, spec, "KVarN KV cache: layer {il} was initialized with another --kv spec");
+            let group = spec.group;
+            kk.stage_k.extend_from_slice(&k);
+            kk.stage_v.extend_from_slice(v);
+            if kk.stage_k.len() == group * kv_dim {
+                let tile = kk.pool.alloc_standalone()
+                    .unwrap_or_else(|e| panic!("KVarN KV cache: layer {il}: allocate tile: {e}"));
+                kk.pool.seal_tokens(tile, &kk.stage_k, &kk.stage_v)
+                    .unwrap_or_else(|e| panic!("KVarN KV cache: layer {il}: seal tile {tile}: {e}"));
+                kk.tiles.push(tile);
+                kk.stage_k.clear();
+                kk.stage_v.clear();
+            }
+            let sealed = kk.tiles.len() * group;
+            let staged = kk.stage_k.len() / kv_dim;
+            assert_eq!(sealed + staged, pos + 1, "KVarN KV cache: layer {il} holds {sealed} sealed + {staged} staged rows at pos {pos}");
+            let mut km = vec![0f32; (pos + 1) * kv_dim];
+            let mut vm = vec![0f32; (pos + 1) * kv_dim];
+            let mut decoded: Vec<Option<(Vec<f32>, Vec<f32>)>> = (0..kk.tiles.len()).map(|_| None).collect();
+            let (pool, tiles) = (&kk.pool, &kk.tiles);
+            for &t in cells {
+                assert!(t <= pos, "KVarN KV cache: layer {il} cell {t} beyond position {pos}");
+                let (src_k, src_v, row) = if t < sealed {
+                    let ti = t / group;
+                    let (dk, dv) = decoded[ti].get_or_insert_with(|| {
+                        pool.dequant_tile(tiles[ti])
+                            .unwrap_or_else(|e| panic!("KVarN KV cache: layer {il}: dequantize tile {}: {e}", tiles[ti]))
+                    });
+                    (&dk[..], &dv[..], t % group)
+                } else {
+                    (&kk.stage_k[..], &kk.stage_v[..], t - sealed)
+                };
+                km[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&src_k[row * kv_dim..(row + 1) * kv_dim]);
+                vm[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&src_v[row * kv_dim..(row + 1) * kv_dim]);
+            }
+            return self.attn_cells(&q, qg, &km, &vm, cells, &sinks);
+        }
         kc.extend_from_slice(&k);
         vc.extend_from_slice(v);
+        self.attn_cells(&q, qg, kc, vc, cells, &sinks)
+    }
+
+    /// Attention of the normed/rotated queries `q` over token-major `kc`/`vc` for `cells`: scaled dot product,
+    /// softmax with per-head sinks and the optional per-head output gate (`qg`).
+    fn attn_cells(&self, q: &[f32], qg: &[f32], kc: &[f32], vc: &[f32], cells: &[usize], sinks: &[f32]) -> Vec<f32> {
+        let c = &self.cfg;
+        let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
+        let qs = if c.q_gate { 2 * hd } else { hd };  // per-head row of attn_q: query, then the gate if any
         let scale = 1.0 / (hd as f32).sqrt();
         let mut out = vec![0f32; nh * hd];
         let mut sc = vec![0f32; cells.len()];
@@ -2597,5 +2689,176 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A loaded tiny qwen3 with `kv` forced on or off, independent of the process environment.
+    fn tiny_kv_model(g: &Gguf, kv: Option<KvarnSpec>) -> Model<'_> {
+        let mut m = Model::load(g).unwrap();
+        m.kv_spec = kv;
+        m
+    }
+
+    fn tiny_tokens(n: usize) -> Vec<u32> { (0..n).map(|i| ((i * 5 + 1) % 8) as u32).collect() }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    fn l2_rel(a: &[f32], b: &[f32]) -> f32 {
+        let d = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum::<f32>().sqrt();
+        let n = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        d / n.max(1e-12)
+    }
+
+    fn cosine(a: &[f32], b: &[f32]) -> f32 {
+        let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
+        dot / (na * nb).max(1e-12)
+    }
+
+    fn tick_model(m: &Model, toks: &[u32]) -> (Vec<Vec<f32>>, State) {
+        let mut st = State::new(&m.cfg);
+        let out = toks.iter().map(|&t| m.step(&mut st, t)).collect();
+        (out, st)
+    }
+
+    /// The one KVarN cache of the single attention layer, checking that the layer keeps no f32 KV rows alongside it.
+    fn layer_kvarn(ls: &LayerState) -> &KvarnKv {
+        match ls {
+            LayerState::Attn { k, v, kvarn: Some(kk), .. } => {
+                assert!(k.is_empty() && v.is_empty(), "a KVarN layer must not keep f32 K/V rows");
+                kk
+            }
+            LayerState::Attn { kvarn: None, .. } => panic!("the layer has no KVarN cache"),
+            LayerState::Recurrent { .. } => panic!("not an attention layer"),
+        }
+    }
+
+    #[test]
+    fn validate_kvarn_spec_rejects_unsupported_kv_width() {
+        let err = validate_kvarn_spec(96, KvarnSpec::REFERENCE).unwrap_err().to_string();
+        assert!(err.contains("96"), "error must name the unsupported kv_dim: {err}");
+        assert!(err.contains("kvarn_ref"), "error must name the canonical --kv spec: {err}");
+        assert!(err.contains("64") && err.contains("512"), "error must list the supported geometry: {err}");
+        for d in [64, 128, 256, 512] { validate_kvarn_spec(d, KvarnSpec::REFERENCE).unwrap(); }
+        let spec = crate::kvarn::spec::parse("kvarn4v2").unwrap();
+        let err = validate_kvarn_spec(96, spec).unwrap_err().to_string();
+        assert!(err.contains("96") && err.contains("kvarn4v2"), "{err}");
+        validate_kvarn_spec(64, spec).unwrap();
+    }
+
+    #[test]
+    fn kvarn_reference_matches_f32_on_step_and_prefill() {
+        let path = std::env::temp_dir().join(format!("strata_kvarn_ref_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let base = tiny_kv_model(&g, None);
+        let quant = tiny_kv_model(&g, Some(KvarnSpec::REFERENCE));
+        assert_eq!(KvarnSpec::REFERENCE.canonical_name(), "kvarn_ref");
+        let toks = tiny_tokens(140);
+        let (lb, sb) = tick_model(&base, &toks);
+        let (lk, sk) = tick_model(&quant, &toks);
+        let worst_step = lb.iter().zip(&lk).map(|(a, b)| max_abs_diff(a, b)).fold(0.0, f32::max);
+        // The f32 path keeps exactly the old rows and no KVarN cache.
+        match &sb.layers[0] {
+            LayerState::Attn { k, v, kvarn: None, .. } => {
+                assert_eq!(k.len(), toks.len() * 64);
+                assert_eq!(v.len(), toks.len() * 64);
+            }
+            _ => panic!("the f32 path must keep f32 KV rows and no KVarN cache"),
+        }
+        let kk = layer_kvarn(&sk.layers[0]);
+        assert_eq!(kk.tiles.len(), 1, "140 tokens complete one 128-token group");
+        assert_eq!(kk.stage_k.len(), (toks.len() - 128) * 64);
+        assert_eq!(kk.stage_v.len(), (toks.len() - 128) * 64);
+        // Prefill runs the batched path (`mixer_batch` -> `attn_mix` per token), then compare its logits with f32.
+        let mut pb = State::new(&base.cfg);
+        let mut pq = State::new(&quant.cfg);
+        let lbp = base.prefill(&mut pb, &toks, &mut |_| {});
+        let lqp = quant.prefill(&mut pq, &toks, &mut |_| {});
+        let worst_prefill = max_abs_diff(&lbp, &lqp);
+        let kk_prefill = layer_kvarn(&pq.layers[0]);
+        assert_eq!(kk_prefill.tiles.len(), 1);
+        assert_eq!(kk_prefill.stage_k.len(), (toks.len() - 128) * 64);
+        // The last step and the prefill of the same tokens end at the same logits too.
+        let step_vs_prefill = max_abs_diff(lk.last().unwrap(), &lqp);
+        println!("kvarn_ref step max abs diff {worst_step:e}, prefill max abs diff {worst_prefill:e}, step-vs-prefill {step_vs_prefill:e}");
+        assert!(worst_step < 5e-3, "kvarn_ref step differs from f32 by {worst_step}");
+        assert!(worst_prefill < 5e-3, "kvarn_ref prefill differs from f32 by {worst_prefill}");
+        drop(g);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn kvarn4v2_is_finite_and_bounded_against_f32() {
+        let path = std::env::temp_dir().join(format!("strata_kvarn4v2_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let spec = crate::kvarn::spec::parse("kvarn4v2").unwrap();
+        let base = tiny_kv_model(&g, None);
+        let quant = tiny_kv_model(&g, Some(spec));
+        // Past one group so the comparison spans sealed-tile dequantization, not only the f32 stage.
+        let toks = tiny_tokens(135);
+        let (lb, sb) = tick_model(&base, &toks);
+        let (lk, sk) = tick_model(&quant, &toks);
+        let mut worst_rel = 0.0f32;
+        let mut worst_cos = 1.0f32;
+        let mut worst_abs = 0.0f32;
+        for (i, (a, b)) in lb.iter().zip(&lk).enumerate() {
+            assert!(a.iter().all(|v| v.is_finite()));
+            assert!(b.iter().all(|v| v.is_finite()), "kvarn4v2 logits must be finite: {b:?}");
+            if i < 127 {
+                // Until the first group seals, all K/V rows are still the exact f32 stage: same bits as f32.
+                assert_eq!(max_abs_diff(b, a), 0.0, "staged tokens must match f32 exactly at token {i}");
+            }
+            worst_rel = worst_rel.max(l2_rel(b, a));
+            worst_cos = worst_cos.min(cosine(b, a));
+            worst_abs = worst_abs.max(max_abs_diff(b, a));
+        }
+        let kk = layer_kvarn(&sk.layers[0]);
+        assert_eq!(kk.tiles.len(), 1, "the 4v2 comparison must include a sealed (dequantized) tile");
+        assert_eq!(kk.stage_k.len(), (toks.len() - 128) * 64);
+        // The sealed tile round-trips to the f32 K/V history it encoded: 4-bit K and 2-bit V quantization error.
+        let (dk, dv) = kk.pool.dequant_tile(kk.tiles[0]).unwrap();
+        let (fk, fv) = match &sb.layers[0] {
+            LayerState::Attn { k, v, .. } => (&k[..128 * 64], &v[..128 * 64]),
+            _ => panic!("not an attention layer"),
+        };
+        let (k_err, v_err) = (l2_rel(&dk, fk), l2_rel(&dv, fv));
+        println!("kvarn4v2 tile dequant rel L2: K {k_err:.4}, V {v_err:.4}");
+        assert!(k_err < 0.15, "sealed 4-bit K differs from f32 by {k_err} (layout/quant check)");
+        assert!(v_err < 0.6, "sealed 2-bit V differs from f32 by {v_err} (layout/quant check)");
+        println!("kvarn4v2 max rel L2 {worst_rel:.4}, min cosine {worst_cos:.6}, max abs diff {worst_abs:.4}");
+        assert!(worst_rel < 1.0, "kvarn4v2 relative L2 error vs f32 is {worst_rel}");
+        assert!(worst_cos > 0.5, "kvarn4v2 cosine vs f32 is {worst_cos}");
+        drop(g);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn kvarn_cache_seals_a_tile_past_the_group_boundary() {
+        let path = std::env::temp_dir().join(format!("strata_kvarn_seal_{}.gguf", std::process::id()));
+        make_qwen3(&path, 0);
+        let g = Gguf::open(&path).unwrap();
+        let n = 135;
+        let toks = tiny_tokens(n);
+        let (lb, _) = tick_model(&tiny_kv_model(&g, None), &toks);
+        let (lk, sk) = tick_model(&tiny_kv_model(&g, Some(KvarnSpec::REFERENCE)), &toks);
+        let kk = layer_kvarn(&sk.layers[0]);
+        assert_eq!(kk.tiles.len(), 1, "135 tokens fill one 128-token group");
+        assert_eq!(kk.pool.allocated(), 1, "the sealed group owns one tile");
+        assert_eq!(kk.stage_k.len(), (n - 128) * 64, "the partial group stays staged");
+        assert_eq!(kk.stage_v.len(), (n - 128) * 64, "the partial group stays staged");
+        assert!(lk.iter().all(|l| l.iter().all(|v| v.is_finite())), "non-finite logits");
+        let last = lk.last().unwrap();
+        let rel = l2_rel(last, lb.last().unwrap());
+        let cos = cosine(last, lb.last().unwrap());
+        println!("kvarn_ref 135-token last-logit rel L2 vs f32: {rel:.5}, cosine: {cos:.6}");
+        assert!(rel < 5e-3, "kvarn_ref after a tile seal: relative L2 error {rel} >= 5e-3");
+        assert!(cos > 0.999, "kvarn_ref after a tile seal: cosine {cos} <= 0.999");
+        drop(g);
+        std::fs::remove_file(&path).ok();
     }
 }

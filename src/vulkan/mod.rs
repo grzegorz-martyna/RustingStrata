@@ -479,6 +479,7 @@ impl Vk {
     /// The usable GPU with index `device` (`backend::device_order`). Fails with "Vulkan init" (and the reasons) when there is none.
     pub fn new(device: usize) -> anyhow::Result<Vk> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        crate::cuda::ensure_kv_supported(kv_k_mode, kv_v_mode)?;
         // ponytail: Vulkan turbo gave wrong text on Qwen3-4B (RTX 3060) and its hd 128 prefill needs 64000 B of shared
         // memory; refused until fixed, `STRATA_VK_TURBO=1` opens it for tests.
         let ready = |m: u32| m < 4 || m == 7;  // f16, q8, q4, q2 and q5

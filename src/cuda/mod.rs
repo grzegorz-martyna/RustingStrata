@@ -291,9 +291,14 @@ unsafe impl Send for Graph {}
 /// and run attention as its CPU flash attention does (LLAMA_Q8 in kernels.cu).
 pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_some() }
 
+/// Sentinel mode for a KVarN `--kv`/`--k`/`--v` selection; no GPU KV layout implements it yet.
+pub const KV_MODE_KVARN: u32 = 8;
+
 /// Independent per-side cache modes: `0 = f16`, `1 = q8`, `2 = q4`, `3 = q2`,
-/// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`. The K and V halves may differ.
+/// `4 = turbo4`, `5 = turbo3`, `6 = turbo2`, `7 = q5`; any `kvarn*` name is [`KV_MODE_KVARN`].
+/// The K and V halves may differ.
 fn parse_kv_mode(s: &str) -> u32 {
+    if crate::kvarn::args::is_kvarn_name(s) { return KV_MODE_KVARN; }
     match s {
         "q2" => 3, "q4" => 2, "q5" => 7, "q8" => 1,
         "turbo4" | "turboquant" | "4" => 4,
@@ -303,26 +308,36 @@ fn parse_kv_mode(s: &str) -> u32 {
     }
 }
 
+/// One side of the `STRATA_KV` fallback string: a whole string starting with `kvarn` is a single KVarN name (its
+/// explicit form may carry `-` separators); otherwise `a-b` is a K/V pair and each side goes through the name table.
+fn kv_env_fallback_mode(s: &str, k_side: bool) -> u32 {
+    if crate::kvarn::args::is_kvarn_name(s) { return KV_MODE_KVARN; }
+    match s {
+        "turbo4v3" => if k_side { 4 } else { 5 },
+        "turbo4v2" => if k_side { 4 } else { 6 },
+        "turbo3v2" => 5,
+        other => match other.split_once('-') { Some((k, v)) => parse_kv_mode(if k_side { k } else { v }), None => parse_kv_mode(other) },
+    }
+}
+
+/// GPU device creation refuses a KVarN selection before any kernel compile or KV cache allocation: only legacy modes
+/// `0..=7` are implemented on the CUDA/HIP/Vulkan KV path. KVarN runs on the CPU reference path (omit `--gpu`), and
+/// EXL3 Qwen4 selects its KVarN spec with `STRATA_EXL3_KVARN`.
+pub fn ensure_kv_supported(k: u32, v: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(k <= 7 && v <= 7,
+        "KVarN --kv/--k/--v is not implemented on the CUDA/HIP/Vulkan KV path yet (modes K={k}, V={v}); use a legacy format (f16, q8, q5, q4, q2, turbo4/3/2) or the CPU reference (omit --gpu); EXL3 Qwen4 selects its KVarN spec with STRATA_EXL3_KVARN");
+    Ok(())
+}
+
 pub fn kv_k_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_K") { return parse_kv_mode(&s); }
-    if let Ok(s) = std::env::var("STRATA_KV") {
-        return match s.as_str() {
-            "turbo4v3" | "turbo4v2" => 4, "turbo3v2" => 5,
-            // "a-b" is a K/V pair ("f16-q8", the legacy "turbo4-3"): each side through the name table.
-            other => match other.split_once('-') { Some((k, _)) => parse_kv_mode(k), None => parse_kv_mode(other) },
-        };
-    }
+    if let Ok(s) = std::env::var("STRATA_KV") { return kv_env_fallback_mode(&s, true); }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
 }
 
 pub fn kv_v_mode() -> u32 {
     if let Ok(s) = std::env::var("STRATA_KV_V") { return parse_kv_mode(&s); }
-    if let Ok(s) = std::env::var("STRATA_KV") {
-        return match s.as_str() {
-            "turbo4v3" | "turbo3v2" => 5, "turbo4v2" => 6,
-            other => match other.split_once('-') { Some((_, v)) => parse_kv_mode(v), None => parse_kv_mode(other) },
-        };
-    }
+    if let Ok(s) = std::env::var("STRATA_KV") { return kv_env_fallback_mode(&s, false); }
     u32::from(std::env::var_os("STRATA_KV_Q8").is_some())
 }
 
@@ -989,6 +1004,7 @@ impl Gpu {
     }
 
     fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
+        ensure_kv_supported(kv_k_mode, kv_v_mode)?;
         // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
         let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
             std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
@@ -3009,6 +3025,55 @@ impl Backend for Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// KVarN names map to the sentinel mode through the per-side table and the `STRATA_KV` fallback (single names,
+    /// including the explicit form's `-` separators, and `K-V` pairs where only the KVarN side is 8).
+    #[test]
+    fn kvarn_names_map_to_the_sentinel_mode() {
+        assert_eq!(super::KV_MODE_KVARN, 8);
+        assert_eq!(super::parse_kv_mode("kvarn4v2"), super::KV_MODE_KVARN);
+        assert_eq!(super::parse_kv_mode("kvarn_k4v2_g64"), 8);
+        assert_eq!(super::parse_kv_mode("KVARN4"), 8);
+        assert_eq!(super::parse_kv_mode("kvarnfoo"), 8);
+        assert_eq!(super::parse_kv_mode("f16"), 0);
+        assert_eq!(super::parse_kv_mode("q8"), 1);
+        assert_eq!(super::parse_kv_mode("q5"), 7);
+        assert_eq!(super::parse_kv_mode("turbo4"), 4);
+        assert_eq!(super::parse_kv_mode("turbo3"), 5);
+        assert_eq!(super::parse_kv_mode("turbo2"), 6);
+        assert_eq!(super::parse_kv_mode("bogus"), 0);
+        for s in ["kvarn4v2", "kvarn_k4v2_g64", "kvarn-k4v2"] {
+            assert_eq!(super::kv_env_fallback_mode(s, true), 8, "{s} K");
+            assert_eq!(super::kv_env_fallback_mode(s, false), 8, "{s} V");
+        }
+        assert_eq!(super::kv_env_fallback_mode("f16-q8", true), 0);
+        assert_eq!(super::kv_env_fallback_mode("f16-q8", false), 1);
+        assert_eq!(super::kv_env_fallback_mode("q8-kvarn4v2", true), 1);
+        assert_eq!(super::kv_env_fallback_mode("q8-kvarn4v2", false), 8);
+        assert_eq!(super::kv_env_fallback_mode("turbo4v3", true), 4);
+        assert_eq!(super::kv_env_fallback_mode("turbo4v3", false), 5);
+        assert_eq!(super::kv_env_fallback_mode("turbo4v2", true), 4);
+        assert_eq!(super::kv_env_fallback_mode("turbo4v2", false), 6);
+        assert_eq!(super::kv_env_fallback_mode("turbo3v2", true), 5);
+        assert_eq!(super::kv_env_fallback_mode("turbo3v2", false), 5);
+    }
+
+    /// Every legacy mode pair is accepted; the KVarN sentinel (and mixed or unknown modes) is refused with a message
+    /// naming KVarN and the CPU reference path.
+    #[test]
+    fn ensure_kv_supported_accepts_legacy_and_rejects_kvarn() {
+        for k in 0..=7u32 {
+            for v in 0..=7u32 {
+                assert!(super::ensure_kv_supported(k, v).is_ok(), "{k}/{v}");
+            }
+        }
+        for (k, v) in [(8, 8), (8, 0), (0, 8), (8, 4), (10, 10)] {
+            let e = super::ensure_kv_supported(k, v).unwrap_err().to_string();
+            assert!(e.contains("KVarN"), "{e}");
+            assert!(e.contains("CPU"), "{e}");
+            assert!(e.contains("STRATA_EXL3_KVARN"), "{e}");
+        }
+    }
 
     /// `pin_host`'s GeForce fallback: the pages of a read-only file mapping become private anonymous pages at the
     /// same addresses with the same bytes, and writable (no device needed).

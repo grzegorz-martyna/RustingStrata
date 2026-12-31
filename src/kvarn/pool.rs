@@ -470,6 +470,63 @@ impl TilePool {
         Ok(out)
     }
 
+    /// Allocate a detached tile for an append-only single-sequence cache (no radix prefix node). The tile is never
+    /// idle, so capacity eviction cannot recycle it; seal it with [`TilePool::seal_tokens`] or [`TilePool::seal`].
+    pub fn alloc_standalone(&mut self) -> Result<u32> {
+        self.alloc_tile()
+    }
+
+    /// Seal one completed group given token-major K/V (`[group, head_dim]`, all KV heads flattened in the
+    /// projection's own order). Converts to the per-slice record layout of [`TilePool::seal`].
+    pub fn seal_tokens(&mut self, tile_id: u32, k_tokens: &[f32], v_tokens: &[f32]) -> Result<()> {
+        let group = self.spec.group;
+        let kv_dim = self.head_dim;
+        let expect = group * kv_dim;
+        anyhow::ensure!(
+            k_tokens.len() == expect && v_tokens.len() == expect,
+            "KV token tile must be {group} x {kv_dim} = {expect} floats per side, got {} / {}",
+            k_tokens.len(), v_tokens.len()
+        );
+        let (rd, slices) = self.spec.geometry_for(kv_dim)
+            .ok_or_else(|| anyhow::anyhow!("unsupported head_dim {kv_dim} for KVarN"))?;
+        let mut k_tile = vec![0f32; slices * rd * group];
+        let mut v_tile = vec![0f32; slices * rd * group];
+        for s in 0..slices {
+            let base = s * rd * group;
+            for f in 0..rd {
+                let dim = s * rd + f;
+                for t in 0..group {
+                    k_tile[base + f * group + t] = k_tokens[t * kv_dim + dim];
+                    v_tile[base + t * rd + f] = v_tokens[t * kv_dim + dim];
+                }
+            }
+        }
+        self.seal(tile_id, &k_tile, &v_tile)
+    }
+
+    /// Dequantize a sealed tile back to token-major K/V (`[group, head_dim]`): the inverse layout of
+    /// [`TilePool::seal_tokens`], in original (unrotated) space.
+    pub fn dequant_tile(&self, tile_id: u32) -> Result<(Vec<f32>, Vec<f32>)> {
+        let group = self.spec.group;
+        let kv_dim = self.head_dim;
+        let (k_flat, v_flat) = (self.dequant_side(tile_id, false)?, self.dequant_side(tile_id, true)?);
+        let (rd, slices) = self.spec.geometry_for(kv_dim)
+            .ok_or_else(|| anyhow::anyhow!("unsupported head_dim {kv_dim} for KVarN"))?;
+        let mut k_tok = vec![0f32; group * kv_dim];
+        let mut v_tok = vec![0f32; group * kv_dim];
+        for s in 0..slices {
+            let base = s * rd * group;
+            for f in 0..rd {
+                let dim = s * rd + f;
+                for t in 0..group {
+                    k_tok[t * kv_dim + dim] = k_flat[base + f * group + t];
+                    v_tok[t * kv_dim + dim] = v_flat[base + t * rd + f];
+                }
+            }
+        }
+        Ok((k_tok, v_tok))
+    }
+
     /// Rollback mark for speculative (MTP) writes: records the journal length.
     pub fn checkpoint(&self) -> Mark {
         Mark { journal_len: self.journal.len() }
@@ -619,6 +676,66 @@ mod tests {
         // 2 slices: K 11008 B, V 8960 B each.
         assert_eq!(p256.k_side_bytes, 2 * 11008);
         assert_eq!(p256.v_side_bytes, 2 * 8960);
+    }
+
+    fn rel_rms(got: &[f32], want: &[f32]) -> f32 {
+        let num: f64 = got.iter().zip(want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+        let den: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
+        (num / den.max(1e-30)).sqrt() as f32
+    }
+
+    fn smooth_tile(group: usize, kv_dim: usize, seed: f32) -> (Vec<f32>, Vec<f32>) {
+        let k: Vec<f32> = (0..group * kv_dim)
+            .map(|i| {
+                let (t, d) = (i / kv_dim, i % kv_dim);
+                ((t as f32 * 0.07 + d as f32 * 0.11 + seed).sin() * 0.8) + (d as f32 * 0.03).cos() * 0.4
+            })
+            .collect();
+        let v: Vec<f32> = (0..group * kv_dim)
+            .map(|i| {
+                let (t, d) = (i / kv_dim, i % kv_dim);
+                ((t as f32 * 0.05 - d as f32 * 0.09 + seed * 2.0).cos() * 0.7) - (t as f32 * 0.02).sin() * 0.3
+            })
+            .collect();
+        (k, v)
+    }
+
+    #[test]
+    fn standalone_token_tiles_seal_and_dequantize_in_token_order() {
+        let spec = parse("kvarn4v2").unwrap();
+        let (group, kv_dim) = (spec.group, 256usize);
+        let mut p = TilePool::new(spec, kv_dim, 0).unwrap();
+        let (k, v) = smooth_tile(group, kv_dim, 0.3);
+        let id = p.alloc_standalone().unwrap();
+        p.seal_tokens(id, &k, &v).unwrap();
+        let (kd, vd) = p.dequant_tile(id).unwrap();
+        assert_eq!((kd.len(), vd.len()), (group * kv_dim, group * kv_dim));
+        let (rk, rv) = (rel_rms(&kd, &k), rel_rms(&vd, &v));
+        assert!(rk < 0.35, "K token-major roundtrip relative RMS {rk}");
+        assert!(rv < 0.5, "V token-major roundtrip relative RMS {rv}");
+        // Detached tiles are live, not idle: capacity eviction cannot recycle them.
+        assert_eq!(p.idle_count(), 0);
+        assert_eq!(p.allocated(), 1);
+        // A second detached tile past the cap is refused instead of evicting the live one.
+        let mut capped = TilePool::new(parse("kvarn4").unwrap(), 128, 1).unwrap();
+        let first = capped.alloc_standalone().unwrap();
+        capped.seal_tokens(first, &smooth_tile(128, 128, 0.1).0, &smooth_tile(128, 128, 0.1).1).unwrap();
+        assert!(capped.alloc_standalone().is_err(), "live detached tile must not be evicted for capacity");
+    }
+
+    #[test]
+    fn standalone_reference_tiles_round_trip_at_f16_precision() {
+        let spec = KvarnSpec::REFERENCE;
+        let (group, kv_dim) = (spec.group, 128usize);
+        let mut p = TilePool::new(spec, kv_dim, 0).unwrap();
+        let (k, v) = smooth_tile(group, kv_dim, 1.1);
+        let id = p.alloc_standalone().unwrap();
+        p.seal_tokens(id, &k, &v).unwrap();
+        let (kd, vd) = p.dequant_tile(id).unwrap();
+        assert!(rel_rms(&kd, &k) < 2e-3, "reference K roundtrip {}", rel_rms(&kd, &k));
+        assert!(rel_rms(&vd, &v) < 2e-3, "reference V roundtrip {}", rel_rms(&vd, &v));
+        // Token order is preserved: token 0's coefficients differ from token 1's.
+        assert_ne!(kd[..kv_dim], kd[kv_dim..2 * kv_dim]);
     }
 
     #[test]

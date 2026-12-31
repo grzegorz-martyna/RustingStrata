@@ -515,6 +515,7 @@ impl Gpu {
     }
     pub fn new(device: usize) -> anyhow::Result<Gpu> {
         let (kv_k_mode, kv_v_mode) = (crate::cuda::kv_k_mode(), crate::cuda::kv_v_mode());
+        crate::cuda::ensure_kv_supported(kv_k_mode, kv_v_mode)?;
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && crate::cuda::llama_numerics()), "--llama-numerics requires --kv f16 for both keys and values");
         let hip = ffi::Hip::open()?;
         hip.check(unsafe { (hip.init)(0) }, "hipInit")
