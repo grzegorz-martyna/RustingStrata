@@ -1133,7 +1133,28 @@ impl GpuModel<'_> {
                         self.rope_chunk(at(l.b), hd, t, nh, rope)?;
                         self.rope_chunk(kk, hd, t, nkv, rope)?;
                     }
-                    g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    if let Some(spec) = &self.kv_spec {
+                        // Mode 8: the chunk's rows land group-aligned in the staging ring, and between the
+                        // sub-batches the host seal uploads each completed group's records (their rows are still
+                        // in the ring — the invariant `kvarn_store_splits` keeps), so the attention below reads
+                        // the sealed prefix from the records and the tail from the ring.
+                        let group = spec.group;
+                        let pos = self.pos;
+                        let mut sealed = pos / group;
+                        for (a, len) in crate::cuda::kvarn_store_splits(pos, t, group) {
+                            g.put(&[a as i32], &self.step_buf, 0)?;  // the sub-batch's first position
+                            let off = (4 * (a - pos) * kv) as u64;
+                            g.kv_store(kk + off, vv + off, kc[self.cur].addr(), vc[self.cur].addr(), kv, len, self.step_buf.addr(), hd)?;
+                            let now = (a + len) / group;
+                            for tile in sealed..now {
+                                self.kvarn_seal_group(spec, &kc[self.cur], &vc[self.cur], tile)?;
+                            }
+                            sealed = now;
+                        }
+                        g.put(&[self.kv_row(self.pos) as i32], &self.step_buf, 0)?;  // back for the attention
+                    } else {
+                        g.kv_store(kk, vv, kc[self.cur].addr(), vc[self.cur].addr(), kv, t, step, hd)?;
+                    }
                     g.attn_prefill_m_at(at(l.b), kc[self.cur].addr(), vc[self.cur].addr(), 0, at(l.d), step, t, nh, nkv, hd,
                         1.0 / (hd as f32).sqrt(), 0, 0, 0, 0, self.pos)?;
                     g.sigmoid_mul(at(l.d), at(l.a), t * nh * hd)?;

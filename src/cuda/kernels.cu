@@ -7678,6 +7678,364 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 #endif
 }
 
+// ---- KVarN mode 8 (K_MODE == V_MODE == 8) ----
+// Cache layout per side, byte-for-byte the record format of src/kvarn/tile.rs: records `[head][slice][tile]`
+// first — `tiles_cap` of them per (head, slice), `tile::record_bytes/2` u16 words each — then the staging ring,
+// head g's slot r at `(g * KV_GROUP + r) * hd`, raw f16 rows. K records are rows = record_dim (features) x
+// cols = KV_GROUP (tokens), V records rows = KV_GROUP x cols = record_dim (tile.rs record_dims); payload bits
+// LSB-first, then scale[rows] f16, zp[rows] f16, other[cols] f16, dequant `(q * scale[r] + zp[r]) * other[c]`.
+// BITS == 0 (kvarn_ref): rows*cols raw f16 values, no metadata. Records are quantized UNROTATED (rotate = false,
+// like the Qwen4 EXL3 full-attention pool choice — the host seal uses kvarn::tile::store_tile, so a device
+// Sinkhorn would be redundant work for no quality gain at these widths).
+// `record_dim = min(hd, 128)` — KvarnSpec::geometry's table (64 -> 64, 128 -> 128, 256/512 -> 128 x 2/4 slices);
+// it depends on the model's head_dim, which the cubin is compiled before, so it is runtime here, not a define.
+// The allocated tile capacity rides in the step buffer's KV_TCAP_OFF slot (written once at model load and after
+// each cache growth): every kernel that touches the records reads it there.
+// Sealed tokens (t < sealed) read from records, the rest from the staging ring; `sealed` is derived from the
+// position at attention time — no device state a CUDA graph could bake in. Decode: step[0] is the current
+// position, and the host seals a group after the step that completes it, so the previous group boundary
+// step[0] / KV_GROUP * KV_GROUP is sealed. Prefill: step[0] is the chunk's first position and the host seal runs
+// between the chunk's group-aligned kv_store sub-batches, before the attention launch, so (step[0] + T) tokens
+// worth of complete groups are sealed.
+#if K_MODE == 8 && V_MODE == 8
+__device__ __forceinline__ int kv8_rd(int hd) { return hd < 128 ? hd : 128; }
+
+// u16 words of one record (tile.rs record_bytes / 2; the byte count is even for every geometry/bits pair).
+template <int BITS, bool VALUE> __device__ __forceinline__ int kv8_rec_words(int rd, int group) {
+    int rows = VALUE ? group : rd, cols = VALUE ? rd : group;
+    if (BITS == 0) return rows * cols;  // kvarn_ref: rows*cols raw f16 words, no metadata
+    return ((rows * cols * BITS + 7) / 8 + (2 * rows + cols) * 2) / 2;
+}
+
+// PER consecutive dims [d0, d0 + PER) of token t's K (BITS = KV_KBITS, VALUE = false) or V (BITS = KV_VBITS,
+// VALUE = true) row of kv head g, as floats. A PER-dim fetch never spans a slice boundary (rd % PER == 0 and
+// d0 is a PER multiple, so d0 % rd + PER <= rd).
+template <int BITS, bool VALUE, int PER>
+__device__ __forceinline__ void kv8_ld(const u16* c, int nkv, int hd, int tiles_cap, int sealed, int g, int t, int d0, float* o) {
+    int rd = kv8_rd(hd), slices = hd / rd, group = KV_GROUP;
+    if (t >= sealed) {  // the staging ring: head g's slot t % group, raw f16
+        size_t stage = (size_t)nkv * slices * tiles_cap * kv8_rec_words<BITS, VALUE>(rd, group);
+        const u16* p = c + stage + ((size_t)g * group + t % group) * hd + d0;
+#pragma unroll
+        for (int i = 0; i < PER; i++) o[i] = h2f(p[i]);
+        return;
+    }
+    int rows = VALUE ? group : rd, cols = VALUE ? rd : group;
+    int tile = t / group, tok = t - tile * group, s = d0 / rd, f0 = d0 % rd;
+    const u8* rec = (const u8*)c + (((size_t)g * slices + s) * tiles_cap + tile) * (2 * kv8_rec_words<BITS, VALUE>(rd, group));
+    int payload = BITS == 0 ? 0 : (rows * cols * BITS + 7) / 8;
+    const u16* meta = (const u16*)(rec + payload);
+#pragma unroll
+    for (int i = 0; i < PER; i++) {
+        int f = f0 + i;
+        if (BITS == 0) {  // f16 reference records: rows*cols raw values in the storage orientation
+            o[i] = h2f(*(const u16*)(rec + 2 * (VALUE ? (size_t)tok * cols + f : (size_t)f * cols + tok)));
+            continue;
+        }
+        int r = VALUE ? tok : f, col = VALUE ? f : tok;
+        int idx = r * cols + col, bit = idx * BITS;
+        unsigned q = 0;
+#pragma unroll
+        for (int b = 0; b < BITS; b++) { int p = bit + b; q |= (unsigned)((rec[p >> 3] >> (p & 7)) & 1) << b; }
+        o[i] = ((float)q * h2f(meta[r]) + h2f(meta[rows + r])) * h2f(meta[2 * rows + col]);
+    }
+}
+
+// Store `total` values (consecutive tokens of n each, n = nkv * hd) starting at position step[0] into the
+// staging ring's slots — mode-8's kv_store twin: the raw f16 rows never land in the records; the host seal
+// quantizes each completed group between the group-aligned sub-batches a chunk is split into.
+extern "C" __global__ void kv_store_kvarn(const float* k, const float* v, u16* kc, u16* vc, int n, int total,
+                                          const int* step, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int pos = step[0], tiles_cap = step[KV_TCAP_OFF];
+    int rd = kv8_rd(hd), slices = hd / rd;
+    size_t sk = (size_t)(n / hd) * slices * tiles_cap * kv8_rec_words<KV_KBITS, false>(rd, KV_GROUP);
+    size_t sv = (size_t)(n / hd) * slices * tiles_cap * kv8_rec_words<KV_VBITS, true>(rd, KV_GROUP);
+    int t = pos + i / n, w = i % n, g = w / hd, d = w % hd, slot = t % KV_GROUP;
+    kc[sk + ((size_t)g * KV_GROUP + slot) * hd + d] = f2h(k[i]);
+    vc[sv + ((size_t)g * KV_GROUP + slot) * hd + d] = f2h(v[i]);
+}
+
+// Split-position KVarN decode attention, the mode-8 twin of attn_decode_t's non-CP path: grid = (nh / G * nt,
+// ns splits), block (bx, s) serves the G query heads bx*G.. of KV head g over an ns-th of the positions. Every
+// warp walks its J = 4 keys of a 32-key chunk, all G heads scored off one K fetch (kv8_ld, registers); warps
+// < G run the online softmax, then every warp adds its keys' weighted V rows. Partials [acc | max | sum] per
+// head and split, merged by attn_merge exactly as the f16 cache's are. QSA selection, sinks, windows and row
+// tables are rejected at model load, so none appear here.
+template <int PER, int G>
+__device__ void attn_kvarn_t(const float* q, const u16* kc, const u16* vc, float* part, const int* step,
+                             int nh, int nkv, int hd, float scale, int pz, int nt) {
+    constexpr int C = 32, J = C / 8;
+    int tiles_cap = step[KV_TCAP_OFF];
+    int t = blockIdx.x % nt;
+    q += (size_t)t * nh * hd; part += (size_t)t * pz; step += 2 * t;
+    int sealed = step[0] / KV_GROUP * KV_GROUP;
+    int n_pos = step[0] + 1, ns = gridDim.y, per_s = max((n_pos + ns - 1) / ns, 16);
+    int p0 = blockIdx.y * per_s, p1 = min(n_pos, p0 + per_s);
+    int h0 = (blockIdx.x / nt) * G, g = h0 / (nh / nkv);
+    if (p0 >= n_pos) {  // empty split
+        for (int i = 0; i < G; i++)
+            for (int d = threadIdx.x; d < hd + 2; d += blockDim.x)
+                part[((size_t)(h0 + i) * ns + blockIdx.y) * (hd + 2) + d] = d == hd ? -INFINITY : 0.0f;
+        return;
+    }
+    extern __shared__ float sq[];  // G * hd query values, reused for the per-head partial sums at the end
+    __shared__ float ss[G][C], sc[G], sm[G], sl[G];
+    int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < G * hd; i += blockDim.x) sq[i] = q[h0 * hd + i];
+    float acc[G][PER], m = -INFINITY, l = 0.0f;  // m, l: running max and sum of head w (warps w < G)
+#pragma unroll
+    for (int i = 0; i < G; i++)
+#pragma unroll
+        for (int d = 0; d < PER; d++) acc[i][d] = 0.0f;
+    __syncthreads();
+    for (int c0 = p0; c0 < p1; c0 += C) {
+        float kf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int tkey = c0 + w * J + j;
+            if (tkey < p1) kv8_ld<KV_KBITS, false, PER>(kc, nkv, hd, tiles_cap, sealed, g, tkey, lane * PER, kf[j]);
+            else {
+#pragma unroll
+                for (int d = 0; d < PER; d++) kf[j][d] = 0.0f;
+            }
+        }
+        float p[J * G];
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            float qv[PER];
+#pragma unroll
+            for (int d = 0; d < PER; d++) qv[d] = sq[i * hd + lane * PER + d];
+#pragma unroll
+            for (int j = 0; j < J; j++) {
+                float s = 0.0f;
+#pragma unroll
+                for (int d = 0; d < PER; d++) s += qv[d] * kf[j][d];
+                p[j * G + i] = s;
+            }
+        }
+        {
+            constexpr int L = 32 / (J * G);  // lanes holding each score
+            float s = warp_sum_scatter<J * G>(p);
+            int k = lane / L, j = k / G;
+            if (lane % L == 0) ss[k % G][w * J + j] = c0 + w * J + j < p1 ? s * scale : -INFINITY;
+        }
+        __syncthreads();
+        if (w < G) {  // the chunk holds at least one position, so mn is finite
+            float s = ss[w][lane], mn = fmaxf(m, warp_max(s)), e = expf(s - mn), cs = expf(m - mn);
+            ss[w][lane] = e;
+            l = l * cs + warp_sum(e); m = mn;
+            if (lane == 0) sc[w] = cs;
+        }
+        __syncthreads();
+        // V here, after the softmax barrier (attn_decode_t's note: the branch would contract the rescale FMAs):
+        // each warp fetches only its own J keys, so no further barrier is needed before the adds.
+        float vf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int tkey = c0 + w * J + j;
+            if (tkey < p1) kv8_ld<KV_VBITS, true, PER>(vc, nkv, hd, tiles_cap, sealed, g, tkey, lane * PER, vf[j]);
+            else {
+#pragma unroll
+                for (int d = 0; d < PER; d++) vf[j][d] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            float cs = sc[i];
+#pragma unroll
+            for (int d = 0; d < PER; d++) acc[i][d] *= cs;
+        }
+#pragma unroll
+        for (int j = 0; j < J; j++)
+#pragma unroll
+            for (int i = 0; i < G; i++) {
+                float e = ss[i][w * J + j];
+#pragma unroll
+                for (int d = 0; d < PER; d++) acc[i][d] += e * vf[j][d];
+            }
+        __syncthreads();
+    }
+    if (w < G && lane == 0) { sm[w] = m; sl[w] = l; }
+    float* sacc = sq;  // the queries are no longer needed (the loop ends on a barrier)
+#pragma unroll
+    for (int i = 0; i < G; i++) {
+#pragma unroll
+        for (int d = 0; d < PER; d++) sacc[w * hd + lane * PER + d] = acc[i][d];
+        __syncthreads();
+        float* pp = part + ((size_t)(h0 + i) * ns + blockIdx.y) * (hd + 2);
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+            float o = 0.0f;
+            for (int k = 0; k < nw; k++) o += sacc[k * hd + d];
+            pp[d] = o;
+        }
+        if (threadIdx.x == 0) { pp[hd] = sm[i]; pp[hd + 1] = sl[i]; }
+        __syncthreads();
+    }
+}
+
+// One entry point: a switch over (PER, G) keeps every size's register allocation its own, as the per-HD
+// attn_decode entry points do. G is the query group (nh / nkv capped by g * hd <= 2048, as Gpu::attn picks).
+extern "C" __global__ void __launch_bounds__(256) attn_kvarn(const float* q, const u16* kc, const u16* vc,
+                                                            float* part, const int* step, int nh, int nkv, int hd,
+                                                            float scale, int pz, int nt) {
+    int per = hd / 32, grp = nh / nkv;
+#define KV_ATT_CASE(P, G) if (per == P && grp == G) { attn_kvarn_t<P, G>(q, kc, vc, part, step, nh, nkv, hd, scale, pz, nt); return; }
+    KV_ATT_CASE(2, 1) KV_ATT_CASE(2, 2) KV_ATT_CASE(2, 4) KV_ATT_CASE(2, 8)
+    KV_ATT_CASE(4, 1) KV_ATT_CASE(4, 2) KV_ATT_CASE(4, 4) KV_ATT_CASE(4, 8)
+    KV_ATT_CASE(8, 1) KV_ATT_CASE(8, 2) KV_ATT_CASE(8, 4) KV_ATT_CASE(8, 8)
+    KV_ATT_CASE(16, 1) KV_ATT_CASE(16, 2) KV_ATT_CASE(16, 4)
+#undef KV_ATT_CASE
+}
+
+// Masked KVarN prefill attention, the mode-8 twin of the scalar prefill path (attn_prefill_llama's chunk
+// structure with f32 math throughout, as the calibration-free KVarN contract wants). grid = (ceil(T / 16), nh),
+// block = 256: the block serves 16 query rows of one head over 32-key chunks up to the last row's position.
+// Every warp fetches its 4 keys of a chunk once (K into registers for the score butterflies, V into shared
+// memory), 4 rows are scored per warp_sum_scatter pass, one thread a row runs the online softmax, then all
+// threads accumulate their dims of every row over the chunk's keys.
+template <int PER>
+__device__ void attn_prefill_kvarn_t(const float* q, const u16* kc, const u16* vc, const float* qg, float* out,
+                                     const int* step, int T, int nh, int nkv, int hd, float scale) {
+    constexpr int Q = 16, C = 32, J = C / 8, R = (PER * 32 + 255) / 256;  // R: dims a thread accumulates
+    int tiles_cap = step[KV_TCAP_OFF];
+    int pos0 = step[0];
+    int sealed = (pos0 + T) / KV_GROUP * KV_GROUP;
+    int h = blockIdx.y, g = h / (nh / nkv);
+    int t0 = blockIdx.x * Q, nq = min(Q, T - t0);
+    int pmax = pos0 + t0 + nq - 1;
+    extern __shared__ __align__(16) u8 kv_sm[];
+    float* sq = (float*)kv_sm;           // Q x hd queries
+    float* es = sq + Q * hd;             // Q x C scores, then their exps
+    float* ex = es + Q * C;              // C x Q their exps (key-major, as the V loop reads them)
+    u16* vs = (u16*)(ex + C * Q);        // C x hd values
+    __shared__ float sm_m[Q], sm_mn[Q], sm_l[Q], sm_cs[Q];
+    __shared__ int sm_n[Q];
+    int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    for (int x = tid; x < nq * hd; x += blockDim.x) sq[x] = q[((size_t)(t0 + x / hd) * nh + h) * hd + x % hd];
+    if (tid < nq) { sm_m[tid] = -INFINITY; sm_l[tid] = 0.0f; }
+    float acc[Q][R];
+#pragma unroll
+    for (int qi = 0; qi < Q; qi++)
+#pragma unroll
+        for (int r = 0; r < R; r++) acc[qi][r] = 0.0f;
+    __syncthreads();
+    for (int k0 = 0; k0 <= pmax; k0 += C) {
+        int nk = min(C, pmax + 1 - k0);
+        __syncthreads();  // the last chunk's vs/es/ex readers are done
+        float kf[J][PER];
+#pragma unroll
+        for (int j = 0; j < J; j++) {
+            int tkey = k0 + w * J + j;
+            if (tkey <= pmax) {
+                float vf[PER];
+                kv8_ld<KV_KBITS, false, PER>(kc, nkv, hd, tiles_cap, sealed, g, tkey, lane * PER, kf[j]);
+                kv8_ld<KV_VBITS, true, PER>(vc, nkv, hd, tiles_cap, sealed, g, tkey, lane * PER, vf);
+#pragma unroll
+                for (int d = 0; d < PER; d++) vs[(w * J + j) * hd + lane * PER + d] = f2h(vf[d]);
+            } else {
+#pragma unroll
+                for (int d = 0; d < PER; d++) { kf[j][d] = 0.0f; vs[(w * J + j) * hd + lane * PER + d] = 0; }
+            }
+        }
+        __syncthreads();
+        // Scores: 4 rows a warp_sum_scatter pass (lanes 0, 8, 16, 24 hold them), causal per row.
+#pragma unroll
+        for (int rg = 0; rg < Q / 4; rg++) {
+#pragma unroll
+            for (int j = 0; j < J; j++) {
+                int tkey = k0 + w * J + j;
+                float p[4];
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    int i = 4 * rg + u;
+                    float s = 0.0f;
+                    if (i < nq) {
+#pragma unroll
+                        for (int d = 0; d < PER; d++) s += sq[i * hd + lane * PER + d] * kf[j][d];
+                    }
+                    p[u] = s;
+                }
+                float s = warp_sum_scatter<4>(p);
+                if (lane % 8 == 0) {
+                    int i = 4 * rg + lane / 8;
+                    if (i < nq) es[i * C + w * J + j] = tkey <= pos0 + t0 + i ? s * scale : -INFINITY;
+                }
+            }
+        }
+        __syncthreads();
+        // Online softmax: warp w's rows take the exps of their 4 rows, one thread a row sums them.
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            int qi = 4 * w + u, n = min(nk, pos0 + t0 + qi + 1 - k0);
+            if (qi >= nq || n <= 0) continue;
+            const float* e = es + qi * C;
+            float mn = sm_m[qi];
+            for (int j = 0; j < n; j++) mn = fmaxf(mn, e[j]);
+            if (lane < n) ex[lane * Q + qi] = mn == -INFINITY ? 0.0f : expf(e[lane] - mn);
+            if (lane == 0) sm_mn[qi] = mn;
+        }
+        __syncthreads();
+        if (tid < nq) {
+            int n = min(nk, pos0 + t0 + tid + 1 - k0), nn = 0;
+            if (n > 0 && sm_mn[tid] != -INFINITY) {  // else every key so far is past the causal boundary
+                float mn = sm_mn[tid], cs = expf(sm_m[tid] - mn), l = sm_l[tid] * cs;
+                for (int j = 0; j < n; j++) l += ex[j * Q + tid];
+                sm_l[tid] = l; sm_cs[tid] = cs; sm_m[tid] = mn; nn = n;
+            }
+            sm_n[tid] = nn;
+        }
+        __syncthreads();
+        int nqk[Q], nmax = 0;
+#pragma unroll
+        for (int qi = 0; qi < Q; qi++) {
+            nqk[qi] = qi < nq ? sm_n[qi] : 0;
+            nmax = max(nmax, nqk[qi]);
+            if (!nqk[qi]) continue;
+#pragma unroll
+            for (int r = 0; r < R; r++) acc[qi][r] *= sm_cs[qi];
+        }
+        for (int j = 0; j < nmax; j++) {  // per row still key by key; each V value serves every row
+            float e[Q];
+#pragma unroll
+            for (int c = 0; c < Q / 4; c++) *(float4*)(e + 4 * c) = *(const float4*)(ex + j * Q + 4 * c);
+#pragma unroll
+            for (int r = 0; r < R; r++) {
+                if (tid + 256 * r >= hd) continue;
+                float vv = h2f(vs[j * hd + tid + 256 * r]);
+#pragma unroll
+                for (int qi = 0; qi < Q; qi++)
+                    if (j < nqk[qi]) acc[qi][r] += e[qi] * vv;
+            }
+        }
+    }
+#pragma unroll
+    for (int qi = 0; qi < Q; qi++) {
+        if (qi >= nq) continue;
+        int t = t0 + qi;
+        const float* gate = qg ? qg + (size_t)t * nh * 2 * hd + h * 2 * hd + hd : nullptr;
+        float inv = sm_l[qi] > 0.0f ? 1.0f / sm_l[qi] : 0.0f;
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            int d = tid + 256 * r;
+            if (d < hd) out[(size_t)t * nh * hd + h * hd + d] = acc[qi][r] * inv * (gate ? sigmoid(gate[d]) : 1.0f);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) attn_prefill_kvarn(const float* q, const u16* kc, const u16* vc,
+                                                                      const float* qg, float* out, const int* step,
+                                                                      int T, int nh, int nkv, int hd, float scale) {
+    switch (hd / 32) {
+        case 2: attn_prefill_kvarn_t<2>(q, kc, vc, qg, out, step, T, nh, nkv, hd, scale); break;
+        case 4: attn_prefill_kvarn_t<4>(q, kc, vc, qg, out, step, T, nh, nkv, hd, scale); break;
+        case 8: attn_prefill_kvarn_t<8>(q, kc, vc, qg, out, step, T, nh, nkv, hd, scale); break;
+        case 16: attn_prefill_kvarn_t<16>(q, kc, vc, qg, out, step, T, nh, nkv, hd, scale); break;
+    }
+}
+#endif
+
 // ---- MoE ----
 
 // One warp routes one token: softmax over n logits, top-k (ties to the lower index), renormalized weights. Lane

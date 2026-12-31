@@ -4041,6 +4041,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             anyhow::ensure!(host.max_per_key != Some(0), "--max-per-key must be at least 1");
             anyhow::ensure!(host.max_body >= 1, "--max-body must be at least 1 MiB");
             let max_body = host.max_body.checked_mul(1 << 20).context("--max-body is too large")?;
+            // Finding 3 of docs/CRITICAL_FINDINGS.md: the head of a request is read before its key is checked, so
+            // a stranger cannot hold a body's worth of memory and a thread; this caps how many connections may
+            // wait before their key check at all (STRATA_PREAUTH_MAX, 256 unless a whole number above 0).
+            let preauth_max = preauth_max_from(std::env::var("STRATA_PREAUTH_MAX").ok().as_deref());
             let url = format!("http://{addr}/");
             let listener = match TcpListener::bind(&addr) {
                 Err(e) if open && e.kind() == std::io::ErrorKind::AddrInUse => { open_browser(&url); return Ok(()); }
@@ -4050,6 +4054,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // up the others; complete requests run one at a time, in arrival order.
             let (tx, rx) = std::sync::mpsc::channel();
             let open_conns = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            // Connections between accept and their key check (finding 3): a slot is held only while the head is
+            // read, then given back whatever the head turned out to be.
+            let preauth = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
@@ -4114,7 +4121,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Err(e) => say!("{}: {e:#}, keeping the old keys", f.display()),
                     }
                 }
-                let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
+                let (tx, oc, st, a, k, allowed, held, hub, offer, store, preauth) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone(), preauth.clone());
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
                     // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
@@ -4125,8 +4132,14 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let k = k.read().unwrap();
                         (k.any() || serve::host_ok(&r.host, &a, &allowed)) && k.who(&r.auth).is_some_and(|w| w.admin)
                     };
-                    let q = c.set_write_timeout(Some(Duration::from_secs(30))).map_err(Into::into)
-                        .and_then(|_| serve::read_request_limited(&mut BufReader::new(serve::Deadline::new(&c, Instant::now() + serve::REQUEST_TIME)), max_body, &tools_ok));
+                    // Finding 3: with keys configured the head is read first and the key is checked before any
+                    // body byte is buffered; a wrong key, or a connection past the pre-auth cap, is answered in
+                    // there, `Refused`, without waiting for a body it will never read.
+                    let q = match read_request_or_refuse(&c, i, &k, &preauth, preauth_max, max_body, &tools_ok) {
+                        Ok(Got::Ok(q)) => Ok(q),
+                        Ok(Got::Refused) => { oc.fetch_sub(1, Relaxed); return }
+                        Err(e) => Err(e),
+                    };
                     let reply = |v: serde_json::Value, status: &str| {
                         let b = v.to_string();
                         let _ = write!(&c, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
@@ -7370,6 +7383,199 @@ mod pending_action_tests {
 fn send_unload_reply(mut w: TcpStream, model: Option<&str>) {
     let b = json!({"status": "ok", "success": true, "unloaded": true, "model": model}).to_string();
     let _ = write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&w));
+}
+
+/// One request read for the connection thread (finding 3 of docs/CRITICAL_FINDINGS.md): the head first, and with
+/// keys configured the key check before any body byte is buffered. `Refused`: the 401 of a wrong key, or the busy
+/// 503 of the pre-auth cap, is already written with `Connection: close` and no body was read; the caller closes.
+/// Without keys the request is read whole, as before.
+enum Got { Ok(serve::Request), Refused }
+
+/// [`Got`]'s read. With keys configured the head gets [`serve::PREAUTH_TIME`] and a place in `preauth` (at most
+/// `preauth_max` connections not past their key check, `STRATA_PREAUTH_MAX`), and the body [`serve::REQUEST_TIME`].
+fn read_request_or_refuse(mut c: &TcpStream, i: usize, k: &std::sync::RwLock<serve::Keys>, preauth: &AtomicUsize,
+    preauth_max: usize, max_body: usize, tools_ok: &dyn Fn(&serve::Request) -> bool) -> anyhow::Result<Got> {
+    let keyed = k.read().unwrap().any();
+    if keyed && preauth.fetch_add(1, Relaxed) >= preauth_max {
+        preauth.fetch_sub(1, Relaxed);
+        say!("request {i}: {preauth_max} connections not past their key check yet, answered 503");
+        let b = json!({"error": {"message": "server busy, retry later", "type": "overloaded_error"}}).to_string();
+        let _ = c.set_write_timeout(Some(Duration::from_secs(5)));
+        let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}", b.len());
+        let _ = c.shutdown(std::net::Shutdown::Write);
+        return Ok(Got::Refused);
+    }
+    c.set_write_timeout(Some(Duration::from_secs(30)))?;
+    let mut r = BufReader::new(serve::Deadline::new(c, Instant::now() + if keyed { serve::PREAUTH_TIME } else { serve::REQUEST_TIME }));
+    let head = serve::read_head(&mut r);
+    // The slot is held only while the head is read: past it the connection is either refused, or authenticated
+    // and bounded by `--max-waiting` like any other.
+    if keyed { preauth.fetch_sub(1, Relaxed); }
+    let mut head = head?;
+    if !keyed { return serve::read_body(&mut r, &mut head, max_body, tools_ok).map(|_| Got::Ok(head)) }
+    match serve::after_head(k.read().unwrap().who(&head.auth).is_some(), head.chunked || head.body_len > 0) {
+        serve::AfterHead::Refuse => {
+            // The same 401 the arms send, so a browser or a load balancer sees the one it has always seen.
+            serve::cors_keep(c, &head);
+            let b = json!({"error": {"message": "missing or wrong API key", "type": "invalid_api_key"}}).to_string();
+            let _ = write!(c, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(c));
+            serve::drain_before_close(c, 1 << 20, Duration::from_secs(5), Duration::from_secs(1));
+            return Ok(Got::Refused);
+        }
+        serve::AfterHead::Body => {
+            // The BufReader may already hold body bytes read past the head: they are carried over (a fresh
+            // BufReader would drop them), and the body is read under the full request deadline.
+            let buffered = r.buffer().to_vec();
+            drop(r.into_inner());
+            let mut r = BufReader::new(std::io::Cursor::new(buffered).chain(serve::Deadline::new(c, Instant::now() + serve::REQUEST_TIME)));
+            serve::read_body(&mut r, &mut head, max_body, tools_ok)?;
+        }
+        // No body promised: the route arms answer it as before, whether that is the key-less page, `/health` or
+        // a preflight, or the 401 for the rest.
+        serve::AfterHead::Answer => {}
+    }
+    Ok(Got::Ok(head))
+}
+
+/// `STRATA_PREAUTH_MAX`: how many connections may wait before their key check, 256 unless the value is a whole
+/// number above 0.
+fn preauth_max_from(raw: Option<&str>) -> usize {
+    let Some(raw) = raw else { return 256 };
+    match raw.trim().parse::<usize>() {
+        Ok(n @ 1..) => n,
+        _ => { say!("STRATA_PREAUTH_MAX={raw:?} is not a whole number above 0, using 256"); 256 }
+    }
+}
+
+#[cfg(test)]
+mod preauth_tests {
+    use super::{Got, preauth_max_from, read_request_or_refuse};
+    use rusting_strata::serve;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::RwLock;
+    use std::time::{Duration, Instant};
+
+    fn keys(admin: Option<&str>) -> RwLock<serve::Keys> {
+        RwLock::new(serve::Keys { admin: admin.map(str::to_owned), users: vec![] })
+    }
+
+    #[test]
+    fn a_wrong_keys_promised_body_is_refused_without_waiting_for_it() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // A 64 MiB body is promised and never sent: the 401 must not wait for it.
+            c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer wrong-key-1234567890\r\nContent-Type: application/json\r\nContent-Length: 67108864\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got);
+            got
+        });
+        let (c, _) = l.accept().unwrap();
+        let t0 = Instant::now();
+        let got = read_request_or_refuse(&c, 0, &keys(Some("admin-key-1234567890")), &AtomicUsize::new(0), 256, 8 << 20, &|_| false).unwrap();
+        drop(c);
+        assert!(matches!(got, Got::Refused));
+        assert!(t0.elapsed() < Duration::from_secs(5), "the 401 waited for a body it will never read");
+        let text = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(text.contains("missing or wrong API key"));
+        assert!(text.contains("invalid_api_key"));
+        assert!(text.contains("Connection: close"));
+    }
+
+    #[test]
+    fn a_valid_keys_body_is_read() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer admin-key-1234567890\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"messages\":[]}").unwrap();
+        });
+        let (c, _) = l.accept().unwrap();
+        let got = read_request_or_refuse(&c, 0, &keys(Some("admin-key-1234567890")), &AtomicUsize::new(0), 256, 8 << 20, &|_| false).unwrap();
+        drop(c);
+        let _ = client.join().unwrap();
+        let Got::Ok(q) = got else { panic!("a valid key's request was refused") };
+        assert_eq!((q.method.as_str(), q.path.as_str(), q.auth.as_str(), q.body_len, q.chunked, q.body.as_slice()),
+            ("POST", "/v1/chat/completions", "Bearer admin-key-1234567890", 15, false, b"{\"messages\":[]}".as_slice()));
+    }
+
+    #[test]
+    fn a_wrong_keys_small_promised_body_is_refused_without_waiting_either() {
+        // Below the 8 MiB cap, so a reader that buffered the body first would wait for it, not refuse it.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer wrong-key-1234567890\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n").unwrap();
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got);
+            got
+        });
+        let (c, _) = l.accept().unwrap();
+        let t0 = Instant::now();
+        let got = read_request_or_refuse(&c, 0, &keys(Some("admin-key-1234567890")), &AtomicUsize::new(0), 256, 8 << 20, &|_| false).unwrap();
+        drop(c);
+        assert!(matches!(got, Got::Refused));
+        assert!(t0.elapsed() < Duration::from_secs(5), "the 401 waited for a body it will never read");
+        let text = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(text.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        assert!(text.contains("invalid_api_key"));
+    }
+
+    #[test]
+    fn without_keys_the_request_is_read_whole_as_before() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.write_all(b"POST /api/unload HTTP/1.1\r\nHost: h\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\nx=1").unwrap();
+        });
+        let (c, _) = l.accept().unwrap();
+        let got = read_request_or_refuse(&c, 0, &keys(None), &AtomicUsize::new(0), 256, 8 << 20, &|_| false).unwrap();
+        drop(c);
+        let _ = client.join().unwrap();
+        let Got::Ok(q) = got else { panic!("without keys every request is read") };
+        assert_eq!((q.form, q.body.as_slice()), (true, b"x=1".as_slice()));
+    }
+
+    #[test]
+    fn past_the_preauth_cap_the_busy_503_is_written() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let _ = c.read_to_end(&mut got);
+            got
+        });
+        let (c, _) = l.accept().unwrap();
+        let preauth = AtomicUsize::new(1);
+        let got = read_request_or_refuse(&c, 0, &keys(Some("admin-key-1234567890")), &preauth, 1, 8 << 20, &|_| false).unwrap();
+        drop(c);
+        assert!(matches!(got, Got::Refused));
+        assert_eq!(preauth.load(Ordering::Relaxed), 1);
+        let text = String::from_utf8(client.join().unwrap()).unwrap();
+        assert!(text.starts_with("HTTP/1.1 503 Service Unavailable\r\n"));
+        assert!(text.contains("Retry-After: 2"));
+        assert!(text.contains("server busy, retry later"));
+    }
+
+    #[test]
+    fn preauth_max_is_256_unless_a_whole_number_above_0() {
+        assert_eq!(preauth_max_from(None), 256);
+        assert_eq!(preauth_max_from(Some("64")), 64);
+        assert_eq!(preauth_max_from(Some(" 8 ")), 8);
+        assert_eq!(preauth_max_from(Some("0")), 256);
+        assert_eq!(preauth_max_from(Some("many")), 256);
+        assert_eq!(preauth_max_from(Some("-1")), 256);
+    }
 }
 
 fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Loaded>, e: &Engine, s: &Serving, i: usize,

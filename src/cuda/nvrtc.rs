@@ -18,6 +18,11 @@ struct Nvrtc {
     log: unsafe extern "C" fn(Prog, *mut c_char) -> c_int,
     cubin_size: unsafe extern "C" fn(Prog, *mut usize) -> c_int,
     cubin: unsafe extern "C" fn(Prog, *mut c_char) -> c_int,
+    /// PTX-only compile route, used by the kernel compile tests on hosts whose ptxas cannot link a source.
+    #[cfg_attr(not(test), allow(dead_code))]
+    ptx_size: unsafe extern "C" fn(Prog, *mut usize) -> c_int,
+    #[cfg_attr(not(test), allow(dead_code))]
+    ptx: unsafe extern "C" fn(Prog, *mut c_char) -> c_int,
     destroy: unsafe extern "C" fn(*mut Prog) -> c_int,
     _lib: Library,
 }
@@ -93,6 +98,8 @@ fn open(path: &Path) -> Option<Nvrtc> {
             log: *lib.get(b"nvrtcGetProgramLog\0").ok()?,
             cubin_size: *lib.get(b"nvrtcGetCUBINSize\0").ok()?,
             cubin: *lib.get(b"nvrtcGetCUBIN\0").ok()?,
+            ptx_size: *lib.get(b"nvrtcGetPTXSize\0").ok()?,
+            ptx: *lib.get(b"nvrtcGetPTX\0").ok()?,
             destroy: *lib.get(b"nvrtcDestroyProgram\0").ok()?,
             _lib: lib,
         })
@@ -152,6 +159,40 @@ pub fn cubin(src: &str, arch: &str) -> anyhow::Result<Vec<u8>> {
             let mut b = vec![0u8; len];
             ok((n.cubin)(prog, b.as_mut_ptr() as *mut c_char), "nvrtcGetCUBIN")?;
             Ok(b)
+        })();
+        (n.destroy)(&mut prog);
+        out.context("NVRTC")
+    }
+}
+
+/// Compile `src` to PTX for a `compute_XX` virtual architecture (no ptxas step): the front end alone, for
+/// hosts whose ptxas cannot link a source that compiles cleanly to PTX (the shared full source's `__dp4a`
+/// defect). Returns the PTX text, entry points included.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn ptx(src: &str, compute_arch: &str) -> anyhow::Result<String> {
+    let n = lib().ok_or_else(missing)?;
+    let src = CString::new(src)?;
+    let mut opts = vec![CString::new(format!("--gpu-architecture={compute_arch}"))?, CString::new("-std=c++17")?];
+    for o in extra_opts().split_whitespace() { opts.push(CString::new(o)?); }
+    let ptrs: Vec<*const c_char> = opts.iter().map(|o| o.as_ptr()).collect();
+    let ok = |r: c_int, what: &str| if r == 0 { Ok(()) } else { Err(anyhow::anyhow!("{what} failed: NVRTC error {r}")) };
+    unsafe {
+        let mut prog: Prog = std::ptr::null_mut();
+        ok((n.create)(&mut prog, src.as_ptr(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null()), "nvrtcCreateProgram")?;
+        let out = (|| {
+            let r = (n.compile)(prog, ptrs.len() as c_int, ptrs.as_ptr());
+            if r != 0 {
+                let mut len = 0;
+                let mut log = vec![0u8; if (n.log_size)(prog, &mut len) == 0 { len.max(1) } else { 1 }];
+                (n.log)(prog, log.as_mut_ptr() as *mut c_char);
+                let log = CStr::from_bytes_until_nul(&log).map(|l| l.to_string_lossy().into_owned()).unwrap_or_default();
+                bail!("NVRTC PTX compile failed: NVRTC error {r}\n{log}");
+            }
+            let mut len = 0;
+            ok((n.ptx_size)(prog, &mut len), "nvrtcGetPTXSize")?;
+            let mut b = vec![0u8; len];
+            ok((n.ptx)(prog, b.as_mut_ptr() as *mut c_char), "nvrtcGetPTX")?;
+            Ok(String::from_utf8_lossy(&b).into_owned())
         })();
         (n.destroy)(&mut prog);
         out.context("NVRTC")

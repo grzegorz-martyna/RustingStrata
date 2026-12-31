@@ -20,6 +20,10 @@ pub struct Request {
     /// `Origin` and `Access-Control-Request-Headers`, for `--cors-origin`.
     pub origin: String,
     pub cors_headers: String,
+    /// The head's `Content-Length` (0 when absent), and whether the body is chunked instead: together they say
+    /// whether the head promises a body at all, so its key can be checked before one is buffered.
+    pub body_len: usize,
+    pub chunked: bool,
     pub body: Vec<u8>,
     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
     pub queued: Option<std::sync::Arc<Queued>>,
@@ -69,6 +73,14 @@ pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -
 /// [`read_request_with`] with a caller-supplied default body cap (`max_body`, from `--max-body`). Saved chats and
 /// sandbox files keep at least 256 MiB and 48 MiB when `big` passes.
 pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
+    let mut q = read_head(r)?;
+    read_body(r, &mut q, max_body, big)?;
+    Ok(q)
+}
+
+/// The request line and the headers (capped at 64 KiB): the part of a request that is read before the API key is
+/// checked, with `body` empty and [`Request::body_len`] and [`Request::chunked`] saying whether one is promised.
+pub fn read_head(r: &mut impl BufRead) -> anyhow::Result<Request> {
     let mut h = r.take(64 << 10);
     let mut line = String::new();
     h.read_line(&mut line)?;
@@ -102,18 +114,24 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             _ => {}
         }
     }
+    Ok(Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), body_len: len, chunked, queued: None })
+}
+
+/// The body of a request whose head [`read_head`] returned: the route's cap, then the chunked or Content-Length
+/// bytes, exactly as [`read_request_limited`] always read them.
+pub fn read_body(r: &mut impl BufRead, q: &mut Request, max_body: usize, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<()> {
     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
     // but only from someone the guard lets in.
-    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
-        "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
-        "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
+        "/api/chat" if q.method == "POST" && big(&*q) => max_body.max(256 << 20),
+        "/api/sandbox/file" if q.method == "POST" && big(&*q) => max_body.max(48 << 20),
         _ => max_body,
     };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
     // still io's UnexpectedEof, the error `read_exact` gave.
+    let mut line = String::new();
     let mut body = Vec::new();
-    if chunked {
+    if q.chunked {
         // Each chunk: a hex size (extensions after ';' are ignored), CRLF, the bytes, CRLF. Size 0 ends the body;
         // trailer lines after it are read and dropped.
         loop {
@@ -122,7 +140,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
             if n == 0 { break; }
             if n > max - body.len() {
-                return Err(BodyTooLarge { size: body.len().checked_add(n), limit: max, chunked: true, origin: q.origin }.into());
+                return Err(BodyTooLarge { size: body.len().checked_add(n), limit: max, chunked: true, origin: q.origin.clone() }.into());
             }
             let at = body.len();
             r.by_ref().take(n as u64).read_to_end(&mut body)?;
@@ -137,14 +155,15 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
         }
     } else {
+        let len = q.body_len;
         if len > max {
-            return Err(BodyTooLarge { size: Some(len), limit: max, chunked: false, origin: q.origin }.into());
+            return Err(BodyTooLarge { size: Some(len), limit: max, chunked: false, origin: q.origin.clone() }.into());
         }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
     q.body = body;
-    Ok(q)
+    Ok(())
 }
 
 /// Finishes an early error response without triggering TCP RST (RFC 9112 §9.6): shuts down the write half so the
@@ -178,6 +197,10 @@ pub fn drain_before_close(
 /// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
 pub const REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long the head of a request may take to arrive when keys are configured (the body gets all of
+/// [`REQUEST_TIME`]): a stranger cannot hold a thread past its key check for longer than this.
+pub const PREAUTH_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// A connection read until `end`, which the accept loop sets `REQUEST_TIME` ahead (the error names that limit). Each
 /// read still waits at most 30 s for the next byte, but that alone let a client that sends a byte every 29 s hold its
 /// connection, and a place in `--max-waiting`, for as long as it liked.
@@ -198,6 +221,80 @@ impl Read for Deadline<'_> {
         self.c.set_read_timeout(Some(wait))?;
         // A read that waited for all the time left ran into `end` (Unix reports WouldBlock, Windows TimedOut).
         self.c.read(b).map_err(|e| if wait == left && matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) { late() } else { e })
+    }
+}
+
+/// What the connection thread does with a request head before any body byte is read, when keys are configured
+/// (finding 3 of docs/CRITICAL_FINDINGS.md): a stranger's promised body is refused unread, a valid key's body is
+/// read, and a head that promises no body at all goes straight to the route arms, which answer the key-less
+/// routes (the page, `/health`, a preflight) and the 401 for everything else.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum AfterHead { Refuse, Body, Answer }
+
+/// `authed`: the head's key was one of the configured keys; `has_body`: the head promises one (chunked, or a
+/// `Content-Length` above 0).
+pub fn after_head(authed: bool, has_body: bool) -> AfterHead {
+    match (authed, has_body) {
+        (false, true) => AfterHead::Refuse,
+        (true, true) => AfterHead::Body,
+        (_, false) => AfterHead::Answer,
+    }
+}
+
+#[cfg(test)]
+mod request_reader_tests {
+    use super::{BodyTooLarge, read_body, read_head, read_request_limited};
+    use std::io::BufReader;
+
+    #[test]
+    fn head_then_body_reads_a_content_length_request_like_read_request() {
+        let b = b"POST /v1/chat/completions HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer admin\r\nContent-Type: application/json\r\nContent-Length: 7\r\n\r\n{\"a\":1}";
+        let whole = read_request_limited(&mut BufReader::new(&b[..]), 8 << 20, &|_| false).unwrap();
+        let mut r = BufReader::new(&b[..]);
+        let mut q = read_head(&mut r).unwrap();
+        // The head is all that is read before the key check: no body yet, but what the head promises.
+        assert_eq!((q.body.len(), q.body_len, q.chunked), (0, 7, false));
+        read_body(&mut r, &mut q, 8 << 20, &|_| false).unwrap();
+        assert_eq!((q.method, q.path, q.host, q.auth, q.json, q.body), (whole.method, whole.path, whole.host, whole.auth, whole.json, whole.body));
+    }
+
+    #[test]
+    fn head_then_body_reads_a_chunked_request_with_a_trailer_like_read_request() {
+        let b = b"POST /api/chat HTTP/1.1\r\nHost: h\r\nX-Api-Key: k\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nxyz\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        let whole = read_request_limited(&mut BufReader::new(&b[..]), 8 << 20, &|_| false).unwrap();
+        let mut r = BufReader::new(&b[..]);
+        let mut q = read_head(&mut r).unwrap();
+        assert_eq!((q.body.len(), q.body_len, q.chunked, q.auth.as_str()), (0, 0, true, "Bearer k"));
+        read_body(&mut r, &mut q, 8 << 20, &|_| false).unwrap();
+        assert_eq!((q.method.as_str(), q.path.as_str(), q.host.as_str(), q.auth.as_str(), q.body.as_slice()),
+            (whole.method.as_str(), whole.path.as_str(), whole.host.as_str(), whole.auth.as_str(), whole.body.as_slice()));
+        assert_eq!(q.body, b"abcdxyz".to_vec());
+    }
+
+    #[test]
+    fn head_then_body_keeps_the_body_cap() {
+        let b = b"POST /api/x HTTP/1.1\r\nHost: h\r\nContent-Length: 9\r\n\r\n123456789";
+        let mut r = BufReader::new(&b[..]);
+        let mut q = read_head(&mut r).unwrap();
+        let e = read_body(&mut r, &mut q, 8, &|_| false).unwrap_err();
+        assert!(e.downcast_ref::<BodyTooLarge>().is_some());
+    }
+}
+
+#[cfg(test)]
+mod after_head_tests {
+    use super::{AfterHead, after_head};
+
+    #[test]
+    fn a_strangers_promised_body_is_refused_a_valid_keys_is_read() {
+        assert_eq!(after_head(false, true), AfterHead::Refuse);
+        assert_eq!(after_head(true, true), AfterHead::Body);
+    }
+
+    #[test]
+    fn a_request_that_promises_no_body_goes_to_the_route_arms() {
+        assert_eq!(after_head(false, false), AfterHead::Answer);
+        assert_eq!(after_head(true, false), AfterHead::Answer);
     }
 }
 
@@ -2402,6 +2499,10 @@ mod gone_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
+    /// Calls every probe makes even when the OS schedules it after `stop` is set (the write/read exchange can
+    /// complete in milliseconds), so the concurrency coverage does not depend on thread scheduling.
+    const MIN_CALLS: u32 = 200;
+
     fn pair() -> (TcpStream, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -2490,7 +2591,10 @@ mod gone_tests {
             let stop = Arc::clone(&stop);
             probes.push(std::thread::spawn(move || {
                 let mut calls = 0u32;
-                while !stop.load(Ordering::Relaxed) && calls < 10_000 {
+                // The whole test can finish in milliseconds (the kernel buffers every write), so a probe the
+                // OS schedules late may first see `stop` set: each probe makes at least `MIN_CALLS` calls
+                // regardless, and only then follows `stop`.
+                while (calls < MIN_CALLS || !stop.load(Ordering::Relaxed)) && calls < 10_000 {
                     assert!(!gone(&s));
                     calls += 1;
                 }
@@ -2512,7 +2616,14 @@ mod gone_tests {
         let mut got = 0usize;
         let mut buf = vec![0u8; 4 << 10];
         while got < total {
-            let n = r.read(&mut buf).unwrap();
+            // A timeout is load, not failure: under a parallel test run the reader thread can be starved past
+            // the 5 s read timeout while the probe threads spin. Retry transient errors; only EOF before the
+            // writer finished (or a hard error) fails the test.
+            let n = match r.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => continue,
+                Err(e) => panic!("reading the echoed writes: {e}"),
+            };
             assert!(n > 0, "client reached EOF while the server still wrote");
             got += n;
         }

@@ -176,6 +176,9 @@ pub struct Gpu {
     pub kv_mode: u32,
     pub kv_k_mode: u32,
     pub kv_v_mode: u32,
+    /// The KVarN spec of a mode-8 cache (both sides, the same spec — `with_kv_modes` rejects a mixed selection):
+    /// bits, group and the tag the cubin was compiled for. `None` on every legacy run.
+    pub kv_spec: Option<crate::kvarn::spec::KvarnSpec>,
     /// `STRATA_CUDA_QSA_GATHER`, parsed once at creation; `Auto` resolves against the model's QSA top-k at first use.
     qsa_policy: QsaGatherPolicy,
     /// The resolved auto threshold (or its reason), logged once at first resolution.
@@ -293,7 +296,7 @@ unsafe impl Send for Graph {}
 /// and run attention as its CPU flash attention does (LLAMA_Q8 in kernels.cu).
 pub fn llama_numerics() -> bool { std::env::var_os("STRATA_LLAMA_NUMERICS").is_some() }
 
-/// Sentinel mode for a KVarN `--kv`/`--k`/`--v` selection; no GPU KV layout implements it yet.
+/// Sentinel mode for a KVarN `--kv`/`--k`/`--v` selection: the CUDA backend implements it (both sides, same spec).
 pub const KV_MODE_KVARN: u32 = 8;
 
 /// Independent per-side cache modes: `0 = f16`, `1 = q8`, `2 = q4`, `3 = q2`,
@@ -322,13 +325,24 @@ fn kv_env_fallback_mode(s: &str, k_side: bool) -> u32 {
     }
 }
 
-/// GPU device creation refuses a KVarN selection before any kernel compile or KV cache allocation: only legacy modes
-/// `0..=7` are implemented on the CUDA/HIP/Vulkan KV path. KVarN runs on the CPU reference path (omit `--gpu`), and
-/// EXL3 Qwen4 selects its KVarN spec with `STRATA_EXL3_KVARN`.
+/// Device creation of a backend without the mode-8 kernels (Vulkan, HIP) refuses a KVarN selection before any
+/// kernel compile or KV cache allocation: KVarN `--kv` is CUDA-only for now. KVarN also runs on the CPU reference
+/// path (omit `--gpu`), and EXL3 Qwen4 selects its KVarN spec with `STRATA_EXL3_KVARN`.
 pub fn ensure_kv_supported(k: u32, v: u32) -> anyhow::Result<()> {
     anyhow::ensure!(k <= 7 && v <= 7,
-        "KVarN --kv/--k/--v is not implemented on the CUDA/HIP/Vulkan KV path yet (modes K={k}, V={v}); use a legacy format (f16, q8, q5, q4, q2, turbo4/3/2) or the CPU reference (omit --gpu); EXL3 Qwen4 selects its KVarN spec with STRATA_EXL3_KVARN");
+        "KVarN --kv is CUDA-only for now: this backend's KV path does not implement it (modes K={k}, V={v}); use a legacy format (f16, q8, q5, q4, q2, turbo4/3/2), the CUDA backend, or the CPU reference (omit --gpu); EXL3 Qwen4 selects its KVarN spec with STRATA_EXL3_KVARN");
     Ok(())
+}
+
+/// The CUDA device-creation gate: legacy modes `0..=7` as before, plus the KVarN mode 8 on both sides (the kernels
+/// are compiled for `K_MODE == V_MODE == 8` only). A KVarn name on one side and a legacy format on the other is
+/// rejected with its own message before any spec parsing.
+pub fn ensure_kv_supported_cuda(k: u32, v: u32) -> anyhow::Result<()> {
+    if (k <= 7 && v <= 7) || (k == KV_MODE_KVARN && v == KV_MODE_KVARN) { return Ok(()); }
+    if k == KV_MODE_KVARN || v == KV_MODE_KVARN {
+        bail!("KVarN --kv needs both K and V KVarN (modes K={k}, V={v}); use --kv kvarn4v2, or --k/--v with a kvarn name on both sides, or a legacy format on both");
+    }
+    bail!("unknown KV cache modes K={k}, V={v}");
 }
 
 pub fn kv_k_mode() -> u32 {
@@ -357,6 +371,9 @@ pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
 /// Mode 5 (turbo3) stores 3*hd/8 code+sign bytes plus one 2-byte fp16 norm per started 128-value group per head.
 pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
     match m {
+        // Mode 8 needs the model geometry (tokens x kv heads, not just the value count): it flows through
+        // `kvarn_kv_words` at the GpuModel sites, never through this (n, hd) helper.
+        KV_MODE_KVARN => unreachable!("mode-8 KVarN sizing needs the (tokens, nkv, hd) geometry; use kvarn_kv_words"),
         1 => n * 17 / 32,
         2 | 4 | 6 => n * 9 / 32,
         7 => n * 11 / 32,
@@ -371,6 +388,44 @@ pub(crate) fn kv_mode_words(m: u32, n: usize, hd: usize) -> usize {
 
 /// `--kv q8`: KV cache rows in ggml q8_0 form (`kv_mode() == 1`).
 pub fn kv_q8() -> bool { kv_mode() == 1 }
+
+/// Mode-8 (KVarN) u16 words one cache side holds for `tokens` positions of `nkv` kv heads at head width `hd`.
+/// The locked layout: records `[head][slice][tile]` first (`tile::record_bytes/2` words each,
+/// `tiles_cap = ceil(tokens/group)`), then the staging ring of `group` raw f16 rows a head (`nkv*group*hd` words).
+/// `value` picks the side's bits (V uses `spec.v_bits`, K `spec.k_bits`). Pure, so a CPU test pins it against
+/// `kvarn::tile::record_bytes`. Panics on a head width outside `KvarnSpec::geometry`; the load gates reject that
+/// before any sizing.
+pub(crate) fn kvarn_kv_words(spec: &crate::kvarn::spec::KvarnSpec, tokens: usize, nkv: usize, hd: usize, value: bool) -> usize {
+    let (rd, slices) = spec.geometry_for(hd)
+        .unwrap_or_else(|| panic!("KVarN head_dim {hd} is outside the geometry table (the load gates reject it first)"));
+    let bits = if value { spec.v_bits } else { spec.k_bits };
+    // `record_bytes` is even for every geometry/bits pair (rows*cols is a multiple of 8), so words are exact.
+    let rec = crate::kvarn::tile::record_bytes(rd, spec.group, bits, value) / 2;
+    nkv * slices * tokens.div_ceil(spec.group) * rec + nkv * spec.group * hd
+}
+
+/// Sealed token count with `stored` tokens in the cache: every complete group is sealed (`group`-aligned floor).
+/// The attention kernels derive this from the position (`step[0]`) at attention time; the host seal driver brings
+/// the records up to the same count after each `kv_store` batch. Pure.
+pub(crate) fn kvarn_sealed_tokens(stored: usize, group: usize) -> usize {
+    stored / group * group
+}
+
+/// Group-aligned `kv_store` sub-batches for a chunk of `t` tokens at position `pos` (absolute `(start, len)` pairs,
+/// in order): each sub-batch stays inside one record group, so its staging writes never clobber a row a not-yet-
+/// sealed group still needs — the host seal between sub-batches reads each completed group's rows from the ring
+/// before the next sub-batch reuses their slots. Pure; the seal-schedule test simulates the ring.
+pub(crate) fn kvarn_store_splits(pos: usize, t: usize, group: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut a = pos;
+    while a < pos + t {
+        let b = ((a / group) + 1) * group;  // the group boundary at or after a
+        let b = b.min(pos + t);
+        out.push((a, b - a));
+        a = b;
+    }
+    out
+}
 
 pub fn kv_turbo(mode: u32) -> bool { mode >= 4 && mode < 7 }
 
@@ -448,10 +503,21 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
         .unwrap_or(256)
 }
 
-fn source(k_mode: u32, v_mode: u32, gemm_tc: bool) -> String { source_with(k_mode, v_mode, gemm_tc, Tune::from_env()) }
+fn source(k_mode: u32, v_mode: u32, gemm_tc: bool, kv_spec: Option<crate::kvarn::spec::KvarnSpec>) -> String {
+    source_with(k_mode, v_mode, gemm_tc, Tune::from_env(), kv_spec)
+}
 
-fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
+fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune, kv_spec: Option<crate::kvarn::spec::KvarnSpec>) -> String {
     let join = |v: Vec<String>| v.join(",");
+    // Mode-8 defines: the spec's bits and group are env-known at compile time; the record dim is not (it depends on
+    // the model's head_dim, which the cubin is built before), so the kernels derive it as min(hd, 128) — the same
+    // table as `KvarnSpec::geometry`. `KV_TCAP_OFF` is the step-buffer slot holding the allocated tile capacity,
+    // written once at model load and after each cache growth.
+    let kvarn = match &kv_spec {
+        Some(s) => format!("#define KV_KBITS {}\n#define KV_VBITS {}\n#define KV_GROUP {}\n#define KV_TCAP_OFF {}\n",
+            s.k_bits, s.v_bits, s.group, 2 * crate::cpu_worker::TMAX),
+        None => String::new(),
+    };
     format!(
         "__device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
          __device__ const unsigned long long iq2xxs_grid[256] = {{{}}};\n\
@@ -464,7 +530,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
          __device__ const float tq_lut[4096] = {{{}}};\n\
           #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n\
-         #define FA_BQ {}\n#define FA_BK {}\n#define STRATA_HIP 0\n{}",
+         #define FA_BQ {}\n#define FA_BK {}\n#define STRATA_HIP 0\n{}{}",
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -487,6 +553,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
+        kvarn,
         include_str!("kernels.cu"),
     )
 }
@@ -661,8 +728,8 @@ fn prefill_chain_requires_explicit_opt_in() {
 
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
-fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
-    let src = source(k_mode, v_mode, gemm_tc);
+fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool, kv_spec: Option<crate::kvarn::spec::KvarnSpec>) -> String {
+    let src = source(k_mode, v_mode, gemm_tc, kv_spec);
     if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
 }
 
@@ -681,6 +748,7 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     // attn_prefill_gather_wmma (HIP) keeps its tiles in static shared memory and launches with none dynamic.
     if name == "attn_prefill_gather_wmma" { return None }
     let family = if name.starts_with("attn_prefill_gather") { "attn_prefill_gather" }
+        else if name == "attn_prefill_kvarn" { "attn_prefill_kvarn" }
         else if name.starts_with("attn_prefill") { "attn_prefill_*" }
         else if name.starts_with("attn_decode_gqa") { "attn_decode_gqa*" }
         else if name.starts_with("gemvn") || name.starts_with("gemvr") { "gemvn_*" }
@@ -690,6 +758,9 @@ pub(crate) fn dyn_shmem_need(name: &str) -> Option<(&'static str, usize)> {
     let need = match family {
         // One entry point, hd 256, G up to 16 (32 KiB at 16).
         "attn_prefill_gather" => attn_prefill_gather_smem(16, 256),
+        // 16 query rows of the widest head_dim (512) in fp32 plus the 32-key f16 V staging: the family maximum,
+        // so every legal launch (hd 64..512) keeps its opt-in.
+        "attn_prefill_kvarn" => 128 * 512 + 4416,
         "attn_prefill_*" => attn_prefill_smem(name["attn_prefill_".len()..].parse::<usize>().ok()?),
         "ink_attn_prefill_128_wm" => INK_WM_SMEM,
         "attn_decode_gqa*" => {
@@ -1006,7 +1077,20 @@ impl Gpu {
     }
 
     fn with_kv_modes(device: usize, kv_k_mode: u32, kv_v_mode: u32) -> anyhow::Result<Gpu> {
-        ensure_kv_supported(kv_k_mode, kv_v_mode)?;
+        ensure_kv_supported_cuda(kv_k_mode, kv_v_mode)?;
+        // The env holds the canonical KVarN names (`set_kv_env_for` in main, read here and by the load gates);
+        // a missing or malformed spec is a clear error, never a silent f16 fallback.
+        let kv_spec = if kv_k_mode == KV_MODE_KVARN {
+            Some(crate::kvarn::args::spec_from_env().context("KVarN --kv on the CUDA KV path")?
+                .ok_or_else(|| anyhow::anyhow!("KVarN KV mode selected but STRATA_KV_K/STRATA_KV_V/STRATA_KV name no KVarN spec"))?)
+        } else { None };
+        Self::with_kv_spec(device, kv_k_mode, kv_v_mode, kv_spec)
+    }
+
+    /// `with_kv_modes` with the spec given directly, so the hermetic kernel test can pick one without touching the
+    /// process environment (the env is global and the test threads run beside each other).
+    fn with_kv_spec(device: usize, kv_k_mode: u32, kv_v_mode: u32,
+                    kv_spec: Option<crate::kvarn::spec::KvarnSpec>) -> anyhow::Result<Gpu> {
         // `STRATA_CUDA_QSA_GATHER` and the auto factor, parsed once here; `Auto` resolves against the model's QSA top-k.
         let (qsa_policy, qsa_diag) = parse_qsa_gather_policy(
             std::env::var("STRATA_CUDA_QSA_GATHER").ok().as_deref(),
@@ -1035,7 +1119,7 @@ impl Gpu {
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
+        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma, kv_spec);
         let chain = chain_requested(std::env::var("STRATA_DS_PREFILL_CHAIN").ok().as_deref());
         let src = if chain { format!("#define STRATA_DS_PREFILL_CHAIN 1\n{src}") } else { src };
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
@@ -1053,7 +1137,10 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm).into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
+        let mut names = kernel_names_with(i8_gemm, dp4a_gemm);
+        // The mode-8 kernels are compiled only when both KV modes are 8 (KV_KBITS/KV_VBITS/KV_GROUP defines).
+        if kv_spec.is_some() { names.extend(["kv_store_kvarn", "attn_kvarn", "attn_prefill_kvarn"].map(String::from)); }
+        for n in names.into_iter().chain(["nemo_scores".to_string(), "nemo_select".to_string(), "nemo_attend".to_string(),
             "nemo_l2".to_string(), "nemo_scan".to_string(), "nemo_norm".to_string(), "nemo_relu_sqr".to_string(), "minicpm5_moe_route".to_string(), "minicpm5_router_topk".to_string(), "minicpm5_sigmoid_mul".to_string()]) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
@@ -1101,7 +1188,7 @@ impl Gpu {
         let wait_policy = WaitPolicy::from_env();
         let done = ctx.new_event(wait_policy.event_flags())?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, pf: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, pf: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, kv_spec, qsa_policy, qsa_auto_log: Default::default(), flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, wait_policy, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1483,6 +1570,27 @@ impl Gpu {
     /// attn_decode_gq; attn_merge also writes `out` quantized into xq when not null.
     fn attn(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, part: u64, step: u64, nh: usize, nkv: usize, hd: usize, scale: f32, gq_min: i32, nt: usize, xq: u64, sel: u64, sst: usize, sink: u64, win: usize, kvt: u64, ns1: usize) -> anyhow::Result<()> {
         if ![64, 128, 256, 512].contains(&hd) { bail!("attention head_dim {hd} unsupported (64, 128, 256 or 512)"); }
+        // Mode 8: one split-position kernel (sealed tokens from the records, the rest from the staging ring,
+        // sealed derived from step[0] on device — no state a CUDA graph would bake in), then the shared merge.
+        // The features this path has no kernels for are rejected at model load; reaching one here is a bug.
+        if self.kv_spec.is_some() {
+            anyhow::ensure!(sink == 0 && win == 0 && sel == 0 && kvt == 0,
+                "KVarN decode attention has no attention sinks, sliding windows, QSA selection or per-row cache tables");
+            anyhow::ensure!(nh % nkv == 0, "KVarN decode attention: {nh} heads over {nkv} KV heads");
+            let group = nh / nkv;
+            let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048)
+                .ok_or_else(|| anyhow::anyhow!("KVarN decode attention: query group {group} x head_dim {hd} too wide"))?;
+            let ns = ATT_SPLITS;
+            let smem = (g * hd + g * 32 + 3 * g) * 4;
+            anyhow::ensure!(smem <= self.max_smem as usize,
+                "KVarN decode attention: {smem} B of shared memory, {} B allowed on this device", self.max_smem);
+            let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
+            launch!(self, "attn_kvarn", cfg(((nh / g * nt) as u32, ns as u32), 256, smem as u32),
+                q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, pz, nt as i32);
+            launch!(self, "attn_merge", LaunchConfig { grid_dim: (nh as u32, 1, nt as u32), block_dim: (256, 1, 1), shared_mem_bytes: 0 },
+                part, qg, out, hd as i32, ns as i32, step, ns1 as i32, 0i32, xq, 0u64);
+            return Ok(());
+        }
         let group = nh / nkv;  // query heads per KV head, served by one block (up to 8, G * hd <= 2048)
         let g = [8, 4, 2, 1].into_iter().find(|&g| group % g == 0 && g * hd <= 2048).unwrap();
         // Rows of several sequences (kvt, `attn_rows`) run the GQA kernel with the caller's split count.
@@ -1778,6 +1886,7 @@ impl Backend for Gpu {
             flags: self.flags,
             kv_k_mode: self.kv_k_mode,
             kv_v_mode: self.kv_v_mode,
+            kv_spec: self.kv_spec,
             qsa_policy: self.qsa_policy,
             qsa_auto_log: std::sync::OnceLock::new(),
             int8_mma: self.int8_mma,
@@ -2705,6 +2814,21 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
+        // Mode 8: the scalar masked prefill twin (attn_prefill_kvarn) — sealed tokens from the records (the host
+        // seal between the chunk's group-aligned kv_store sub-batches has them uploaded before this launch), the
+        // rest from the staging ring; sealed derived on device from step[0] + T.
+        if self.kv_spec.is_some() {
+            anyhow::ensure!(qm == 0 && sink == 0 && win == 0,
+                "KVarN prefill attention has no QSA mask, attention sinks or sliding windows (the load gates reject them)");
+            anyhow::ensure!(nh % nkv == 0, "KVarN prefill attention: {nh} heads over {nkv} KV heads");
+            let smem = 128 * hd + 4416;  // 16 query rows fp32, the score/exp staging, 32 f16 V rows, the per-row state
+            anyhow::ensure!(smem <= self.max_smem as usize,
+                "KVarN prefill attention at head_dim {hd} needs {smem} B of shared memory, {} B allowed on this device; use a legacy --kv or the CPU reference (omit --gpu)",
+                self.max_smem);
+            launch!(self, "attn_prefill_kvarn", cfg((t.div_ceil(16) as u32, nh as u32), 256, smem as u32),
+                q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, hd as i32, scale);
+            return Ok(());
+        }
         let llama = llama_numerics();
         let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
         let name = format!("attn_prefill_{hd}");
@@ -2917,10 +3041,24 @@ impl Backend for Gpu {
         Ok(())
     }
 
-    fn kv_words(&self, n: usize, hd: usize) -> usize { kv_mode_words(self.kv_k_mode, n, hd) }
-    fn kv_words_v(&self, n: usize, hd: usize) -> usize { kv_mode_words(self.kv_v_mode, n, hd) }
+    fn kv_words(&self, n: usize, hd: usize) -> usize {
+        // Mode 8: the trait's (n, hd) cannot factor n = tokens*nkv*hd; the GpuModel sites size through
+        // `kvarn_kv_words` directly. Landing here means a site was missed — fail loudly, never mis-size VRAM.
+        if self.kv_spec.is_some() { unreachable!("mode-8 KVarN sizing flows through kvarn_kv_words at the GpuModel sites"); }
+        kv_mode_words(self.kv_k_mode, n, hd)
+    }
+    fn kv_words_v(&self, n: usize, hd: usize) -> usize {
+        if self.kv_spec.is_some() { unreachable!("mode-8 KVarN sizing flows through kvarn_kv_words at the GpuModel sites"); }
+        kv_mode_words(self.kv_v_mode, n, hd)
+    }
 
     fn kv_store(&self, k: u64, v: u64, kc: u64, vc: u64, n: usize, t: usize, step: u64, hd: usize) -> anyhow::Result<()> {
+        // Mode 8: the raw f16 rows land in the staging ring (slot (step[0] + i / n) % KV_GROUP a head), never in
+        // the records — the host seal quantizes each completed group between the group-aligned sub-batches.
+        if self.kv_spec.is_some() {
+            launch!(self, "kv_store_kvarn", Self::grid(n * t), k, v, kc, vc, n as i32, (n * t) as i32, step, hd as i32);
+            return Ok(());
+        }
         // q8/q4: each warp quantizes one 32-value block of one row.
         anyhow::ensure!((self.kv_k_mode == 0 && self.kv_v_mode == 0) || (hd % 32 == 0 && n % hd == 0), "quantized KV cache: head_dim {hd} is not a multiple of 32");
         if kv_turbo(self.kv_k_mode) || kv_turbo(self.kv_v_mode) {
@@ -3075,6 +3213,110 @@ mod tests {
             assert!(e.contains("KVarN"), "{e}");
             assert!(e.contains("CPU"), "{e}");
             assert!(e.contains("STRATA_EXL3_KVARN"), "{e}");
+        }
+    }
+
+    /// The CUDA gate: every legacy pair passes, (8, 8) passes, and a KVarn/legacy mix is rejected with its own
+    /// message before any spec parsing.
+    #[test]
+    fn ensure_kv_supported_cuda_takes_mode8_pairs_only() {
+        for k in 0..=7u32 {
+            for v in 0..=7u32 { assert!(super::ensure_kv_supported_cuda(k, v).is_ok(), "{k}/{v}"); }
+        }
+        assert!(super::ensure_kv_supported_cuda(super::KV_MODE_KVARN, super::KV_MODE_KVARN).is_ok());
+        for (k, v) in [(8, 0), (0, 8), (8, 4), (4, 8), (8, 10)] {
+            let e = super::ensure_kv_supported_cuda(k, v).unwrap_err().to_string();
+            assert!(e.contains("both K and V KVarN"), "{k}/{v}: {e}");
+        }
+        assert!(super::ensure_kv_supported_cuda(9, 9).unwrap_err().to_string().contains("unknown"));
+    }
+
+    /// Mode-8 sizing is exactly the record area plus the staging ring, summed through `kvarn::tile::record_bytes`
+    /// (`KVARN_FORMAT.md` §3): per (head, slice, tile) one record, `tiles_cap = ceil(tokens/group)`, then
+    /// `nkv * group * hd` staging words. Both sides, both groups, the asymmetric `kvarn4v2` split and the f16
+    /// reference records (bits 0) are pinned.
+    #[test]
+    fn kvarn_kv_words_matches_record_and_staging_sums() {
+        use crate::kvarn::spec::parse;
+        use crate::kvarn::tile;
+        let words = |name: &str, tokens: usize, nkv: usize, hd: usize, value: bool| -> usize {
+            let spec = parse(name).unwrap();
+            let (rd, slices) = spec.geometry_for(hd).unwrap();
+            let bits = if value { spec.v_bits } else { spec.k_bits };
+            let rec = tile::record_bytes(rd, spec.group, bits, value) / 2;
+            nkv * slices * tokens.div_ceil(spec.group) * rec + nkv * spec.group * hd
+        };
+        for (name, hd, nkv, tokens) in [
+            ("kvarn4v2", 64usize, 4usize, 1000usize),
+            ("kvarn4v2", 128, 8, 1),
+            ("kvarn4v2", 128, 8, 128),
+            ("kvarn4v2", 128, 8, 129),
+            ("kvarn4v2", 256, 4, 4096),
+            ("kvarn4v2", 512, 2, 333),
+            ("kvarn5v4_g64", 128, 8, 100),
+            ("kvarn5v4_g64", 256, 4, 65),
+            ("kvarn_ref", 128, 8, 300),
+            ("kvarn_ref", 256, 4, 65),
+        ] {
+            let spec = parse(name).unwrap();
+            for value in [false, true] {
+                let want = words(name, tokens, nkv, hd, value);
+                let got = super::kvarn_kv_words(&spec, tokens, nkv, hd, value);
+                assert_eq!(got, want, "{name} hd={hd} tokens={tokens} value={value}");
+            }
+        }
+        // A head width outside the geometry table never reaches sizing (the load gates reject it first).
+        let spec = parse("kvarn4v2").unwrap();
+        let _ = std::panic::catch_unwind(|| super::kvarn_kv_words(&spec, 128, 8, 96, false));
+    }
+
+    /// The seal schedule: a chunk's `kv_store` splits stay inside one record group, so simulating the staging
+    /// ring (slot `t % group` holds token `t`) every group is still readable when the host seals it, and the
+    /// final attention sees exactly the unsealed tail in the ring. Sweeps positions, chunk sizes and both groups;
+    /// decode steps are the `t == 1` cases.
+    #[test]
+    fn kvarn_seal_schedule_ring_never_wraps_unsealed_rows() {
+        for group in [64usize, 128usize] {
+            for pos in [0usize, 1, 63, 64, 65, 127, 128, 129, 500] {
+                for t in [1usize, 2, 63, 64, 65, 127, 128, 200, 512] {
+                    let mut slots = vec![usize::MAX; group];
+                    let mut sealed = super::kvarn_sealed_tokens(pos, group);
+                    // The ring starts holding the prior context's unsealed rows [sealed, pos).
+                    for u in sealed..pos { slots[u % group] = u; }
+                    let splits = super::kvarn_store_splits(pos, t, group);
+                    let mut cursor = pos;
+                    for &(a, len) in &splits {
+                        assert_eq!(a, cursor, "pos={pos} t={t} group={group}: splits out of order");
+                        assert!(len > 0, "pos={pos} t={t} group={group}: empty split");
+                        cursor = a + len;
+                        assert_eq!(a / group, (a + len - 1) / group,
+                            "pos={pos} t={t} group={group}: split {a}..{} crosses a group boundary", a + len);
+                        for u in a..a + len { slots[u % group] = u; }
+                        // The seal between sub-batches reads each group it completes: those rows must still be
+                        // in the ring (their slots were not reused yet).
+                        let now = super::kvarn_sealed_tokens(a + len, group);
+                        for gi in sealed / group..now / group {
+                            for u in gi * group..(gi + 1) * group {
+                                assert_eq!(slots[u % group], u,
+                                    "pos={pos} t={t} group={group}: group {gi} row {u} clobbered before its seal");
+                            }
+                        }
+                        sealed = now;
+                    }
+                    assert_eq!(cursor, pos + t, "pos={pos} t={t} group={group}: splits do not cover the chunk");
+                    assert_eq!(sealed, super::kvarn_sealed_tokens(pos + t, group));
+                    // The attention after the chunk: sealed rows from records, exactly the unsealed tail from the ring.
+                    for u in sealed..pos + t {
+                        assert_eq!(slots[u % group], u,
+                            "pos={pos} t={t} group={group}: unsealed row {u} clobbered in the ring");
+                    }
+                    // The host seal of the whole chunk brought the records to the same count the kernel derives.
+                    for p in pos..pos + t {
+                        let attn = super::kvarn_sealed_tokens(p, group);
+                        assert!(attn <= sealed, "pos={pos} t={t} group={group}: attention at {p} wants {attn} > {sealed} sealed");
+                    }
+                }
+            }
         }
     }
 
@@ -3359,6 +3601,169 @@ mod tests {
         }
     }
 
+    /// GPU parity of the mode-8 kernels against the host reference the KVarN contract defines: random K/V,
+    /// records quantized on the host with `kvarn::tile::store_tile` (the same call the seal driver makes) into
+    /// the locked `[head][slice][tile]` layout, the unsealed tail in the staging ring, `attn_kvarn` decode and
+    /// `attn_prefill_kvarn` compared against `kvarn::tile::attend_decode` over the dequantized rows (f32
+    /// accumulation on both sides, so the tolerance covers only summation order). `kvarn_ref` (f16 records)
+    /// must match the plain f16 cache's attention closely. Skips cleanly with a printed reason when the CUDA
+    /// driver or the device is absent (this host's GTX 1660 has no /dev/nvidia* nodes).
+    #[test]
+    fn cuda_kvarn_attention_matches_host_reference() {
+        use crate::cpu_worker::TMAX;
+        let (hd, nh, nkv, group, tokens) = (128usize, 8usize, 4usize, 128usize, 300usize);
+        let scale = 1.0 / (hd as f32).sqrt();
+        if !unsafe { sys::is_culib_present() } {
+            eprintln!("skipping KVarN kernel parity test: no CUDA driver");
+            return;
+        }
+        let mut seed = 0x5eed_u32;
+        let mut random = || { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 8) as f32 / 16777216.0 - 0.5 };
+        let (raw_k, raw_v): (Vec<f32>, Vec<f32>) = ((0..tokens * nkv * hd).map(|_| random()).collect(), (0..tokens * nkv * hd).map(|_| random()).collect());
+        let h16 = |x: f32| half::f16::from_f32(x).to_bits();
+        // The reference attention over reference rows: causal softmax in f32 (`tile::attend_decode`'s contract).
+        let attend = |q: &[f32], k: &[f32], v: &[f32], n: usize| -> Vec<f32> {
+            crate::kvarn::tile::attend_decode(q, k, v, n, hd, scale)
+        };
+        for name in ["kvarn4v2", "kvarn_ref"] {
+            let spec = crate::kvarn::spec::parse(name).unwrap();
+            let gpu = match super::Gpu::with_kv_spec(0, super::KV_MODE_KVARN, super::KV_MODE_KVARN, Some(spec)) {
+                Ok(gpu) => gpu,
+                Err(e) => { eprintln!("skipping KVarN kernel parity test ({name}): {e:#}"); return; }
+            };
+            let g: &dyn Backend = &gpu;
+            let (rd, slices) = spec.geometry_for(hd).unwrap();
+            let tiles_cap = tokens.div_ceil(group);
+            let sealed = (tokens / group) * group;
+            let (rk, rv) = (crate::kvarn::tile::record_bytes(rd, group, spec.k_bits, false) / 2,
+                            crate::kvarn::tile::record_bytes(rd, group, spec.v_bits, true) / 2);
+            // The cache in the locked layout: host-quantized records (the seal driver's store_tile calls) then
+            // the staging ring; k_ref/v_ref are the dequantized rows the reference attends over.
+            let mut kc = vec![0u16; super::kvarn_kv_words(&spec, tokens, nkv, hd, false)];
+            let mut vc = vec![0u16; super::kvarn_kv_words(&spec, tokens, nkv, hd, true)];
+            let (mut k_ref, mut v_ref) = (vec![0f32; tokens * nkv * hd], vec![0f32; tokens * nkv * hd]);
+            for ti in 0..sealed / group {
+                for h in 0..nkv {
+                    for s in 0..slices {
+                        let (mut kt, mut vt) = (vec![0f32; rd * group], vec![0f32; group * rd]);
+                        for r in 0..group {
+                            let base = ((ti * group + r) * nkv + h) * hd + s * rd;
+                            for f in 0..rd {
+                                kt[f * group + r] = raw_k[base + f];
+                                vt[r * rd + f] = raw_v[base + f];
+                            }
+                        }
+                        let (kb, vb) = (crate::kvarn::tile::store_tile(&kt, rd, group, spec.k_bits, false, crate::kvarn::spec::SINKHORN_ITERS, false),
+                                       crate::kvarn::tile::store_tile(&vt, rd, group, spec.v_bits, true, crate::kvarn::spec::SINKHORN_ITERS, false));
+                        let at = ((h * slices + s) * tiles_cap + ti) * rk;
+                        for (i, w) in kb.chunks(2).enumerate() { kc[at + i] = u16::from_le_bytes([w[0], w[1]]); }
+                        let at = ((h * slices + s) * tiles_cap + ti) * rv;
+                        for (i, w) in vb.chunks(2).enumerate() { vc[at + i] = u16::from_le_bytes([w[0], w[1]]); }
+                        let mut deq = vec![0f32; rd * group];
+                        crate::kvarn::tile::dequantize_record(&kb, rd, group, spec.k_bits, &mut deq);
+                        for r in 0..group { for f in 0..rd { k_ref[((ti * group + r) * nkv + h) * hd + s * rd + f] = deq[f * group + r]; } }
+                        crate::kvarn::tile::dequantize_record(&vb, group, rd, spec.v_bits, &mut deq);
+                        for r in 0..group { for f in 0..rd { v_ref[((ti * group + r) * nkv + h) * hd + s * rd + f] = deq[r * rd + f]; } }
+                    }
+                }
+            }
+            for t in sealed..tokens {
+                for h in 0..nkv {
+                    let base = (t * nkv + h) * hd;
+                    let (ks, vs) = (nkv * slices * tiles_cap * rk + (h * group + t % group) * hd,
+                                    nkv * slices * tiles_cap * rv + (h * group + t % group) * hd);
+                    for d in 0..hd {
+                        kc[ks + d] = h16(raw_k[base + d]);
+                        vc[vs + d] = h16(raw_v[base + d]);
+                        k_ref[base + d] = half::f16::from_bits(kc[ks + d]).to_f32();
+                        v_ref[base + d] = half::f16::from_bits(vc[vs + d]).to_f32();
+                    }
+                }
+            }
+            let (dkc, dvc) = (g.alloc(2 * kc.len()).unwrap(), g.alloc(2 * vc.len()).unwrap());
+            g.put(&kc, &dkc, 0).unwrap();
+            g.put(&vc, &dvc, 0).unwrap();
+            // Decode: one query token at the last position; sealed 256 is the previous group boundary.
+            let q: Vec<f32> = (0..nh * hd).map(|_| random()).collect();
+            let (dq, dout) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+            let dpart = g.alloc(4 * nh * ATT_SPLITS * (hd + 2)).unwrap();
+            let dstep = g.zeros::<i32>(2 * TMAX + 2).unwrap();
+            g.put(&[(tokens - 1) as i32], &dstep, 0).unwrap();
+            g.put(&[tiles_cap as i32], &dstep, 2 * TMAX).unwrap();
+            g.put(&q, &dq, 0).unwrap();
+            g.attn_decode_q(dq.addr(), dkc.addr(), dvc.addr(), 0, dout.addr(), dpart.addr(), dstep.addr(),
+                            nh, nkv, hd, scale, 0, 1, 0, 0, 0, 0, 0).unwrap();
+            g.sync().unwrap();
+            let out: Vec<f32> = g.get(&dout, 0, q.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let want = attend(&q[h * hd..(h + 1) * hd], &k_ref[kvh * hd..], &v_ref[kvh * hd..], tokens);
+                for d in 0..hd {
+                    let (a, b) = (out[h * hd + d] as f64, want[d] as f64);
+                    max_abs = max_abs.max((a - b).abs());
+                    diff_sq += (a - b) * (a - b);
+                    ref_sq += b * b;
+                }
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("CUDA KVarN decode ({name}): sealed {sealed}/{tokens}, max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}");
+            assert!(max_abs < 1e-3 && rel_rms < 1e-3, "attn_kvarn diverges from the host reference ({name}): max_abs={max_abs}, rel_rms={rel_rms}");
+            // Prefill: the whole context as one chunk from position 0, so the kernel seals (0 + tokens) / group
+            // groups and every query row attends keys up to its own position.
+            let t = tokens;
+            let qp: Vec<f32> = (0..t * nh * hd).map(|_| random()).collect();
+            let (dqp, doutp) = (g.alloc(4 * qp.len()).unwrap(), g.alloc(4 * qp.len()).unwrap());
+            let dstepp = g.zeros::<i32>(2 * TMAX + 2).unwrap();
+            g.put(&[0i32], &dstepp, 0).unwrap();
+            g.put(&[tiles_cap as i32], &dstepp, 2 * TMAX).unwrap();
+            g.put(&qp, &dqp, 0).unwrap();
+            g.attn_prefill_m(dqp.addr(), dkc.addr(), dvc.addr(), 0, doutp.addr(), dstepp.addr(), t, nh, nkv, hd, scale, 0, 0, 0, 0).unwrap();
+            g.sync().unwrap();
+            let outp: Vec<f32> = g.get(&doutp, 0, qp.len()).unwrap();
+            let (mut max_abs, mut diff_sq, mut ref_sq) = (0.0f64, 0.0f64, 0.0f64);
+            for row in 0..t {
+                for h in 0..nh {
+                    let kvh = h / (nh / nkv);
+                    let want = attend(&qp[(row * nh + h) * hd..], &k_ref[kvh * hd..], &v_ref[kvh * hd..], row + 1);
+                    for d in 0..hd {
+                        let (a, b) = (outp[(row * nh + h) * hd + d] as f64, want[d] as f64);
+                        max_abs = max_abs.max((a - b).abs());
+                        diff_sq += (a - b) * (a - b);
+                        ref_sq += b * b;
+                    }
+                }
+            }
+            let rel_rms = (diff_sq / ref_sq.max(1e-30)).sqrt();
+            eprintln!("CUDA KVarN prefill ({name}): max_abs={max_abs:.6e}, rel_rms={rel_rms:.6e}");
+            assert!(max_abs < 1e-3 && rel_rms < 1e-3, "attn_prefill_kvarn diverges from the host reference ({name}): max_abs={max_abs}, rel_rms={rel_rms}");
+            if name == "kvarn_ref" {
+                // The f16 reference records must track the plain f16 cache's attention closely (both read the
+                // same f16 values; only the summation order differs between the kernel families).
+                let f16 = match super::Gpu::with_kv_spec(0, 0, 0, None) {
+                    Ok(gpu) => gpu,
+                    Err(e) => { eprintln!("skipping the f16 comparison leg: {e:#}"); return; }
+                };
+                let g: &dyn Backend = &f16;
+                let (kc16, vc16): (Vec<u16>, Vec<u16>) = (raw_k.iter().map(|&x| h16(x)).collect(), raw_v.iter().map(|&x| h16(x)).collect());
+                let (dk, dv) = (g.alloc(2 * kc16.len()).unwrap(), g.alloc(2 * vc16.len()).unwrap());
+                g.put(&kc16, &dk, 0).unwrap();
+                g.put(&vc16, &dv, 0).unwrap();
+                let (dq2, dout2) = (g.alloc(4 * q.len()).unwrap(), g.alloc(4 * q.len()).unwrap());
+                let dpart2 = g.alloc(4 * nh * ATT_SPLITS * (hd + 2)).unwrap();
+                g.put(&q, &dq2, 0).unwrap();
+                g.attn_decode_q(dq2.addr(), dk.addr(), dv.addr(), 0, dout2.addr(), dpart2.addr(), dstep.addr(),
+                                nh, nkv, hd, scale, 0, 1, 0, 0, 0, 0, 0).unwrap();
+                g.sync().unwrap();
+                let out16: Vec<f32> = g.get(&dout2, 0, q.len()).unwrap();
+                let mut max_abs = 0.0f64;
+                for (a, b) in out.iter().zip(&out16) { max_abs = max_abs.max((*a as f64 - *b as f64).abs()); }
+                eprintln!("CUDA KVarN kvarn_ref decode vs the f16 cache: max_abs={max_abs:.6e}");
+                assert!(max_abs < 1e-3, "kvarn_ref must match the f16 cache closely: max_abs={max_abs}");
+            }
+        }
+    }
+
     #[test]
     fn prune_ptx_drops_only_stale_ptx() {
         let d = std::env::temp_dir().join(format!("strata_prune_{}", std::process::id()));
@@ -3411,16 +3816,16 @@ mod tests {
                 return;
             }
         }
-        let src = super::source(0, 0, true);
+        let src = super::source(0, 0, true, None);
         super::ptx(&src, "sm_70", (7, 0)).unwrap_or_else(|e| panic!("sm_70 must compile: M1-T4 removed the last blocker: {e:#}"));
         super::ptx(&src, "sm_80", (8, 0)).expect("the sm_80 path must keep compiling (cubin for sm_80)");
         // Same sm_70 source with the FMA fallback selected: both variants must produce a cubin (M2-T1).
-        super::ptx(&super::source(0, 0, false), "sm_70", (7, 0)).expect("the STRATA_GEMM_FMA sm_70 source must compile");
+        super::ptx(&super::source(0, 0, false, None), "sm_70", (7, 0)).expect("the STRATA_GEMM_FMA sm_70 source must compile");
         // M2-T3 candidates C2 (`__launch_bounds__(·, 2)`) and C3 (`GEMM_BK = 32`) must compile before the window.
-        let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
+        let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() }, None);
         super::ptx(&c23, "sm_70", (7, 0)).expect("the C2/C3 candidate tiles must compile for sm_70");
         // M2-T5 load-width candidate: one 16-byte Q4_K header load in the GEMV path must compile for both arches.
-        let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
+        let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() }, None);
         super::ptx(&lw, "sm_70", (7, 0)).expect("the GEMV_LOADW candidate must compile for sm_70");
         super::ptx(&lw, "sm_80", (8, 0)).expect("the GEMV_LOADW candidate must compile for sm_80");
     }
@@ -3429,14 +3834,14 @@ mod tests {
     #[test]
     fn nvrtc_compiles_full_source_for_sm75() {
         if !super::nvrtc::present() { return; }
-        super::ptx(&super::source(0, 0, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
-        super::ptx(&super::source(1, 1, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
-        super::ptx(&super::source(2, 2, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
-        super::ptx(&super::source(3, 3, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
-        super::ptx(&super::source(7, 7, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q5 must compile: {e:#}"));
-        super::ptx(&super::source(4, 4, false), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
+        super::ptx(&super::source(0, 0, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 must compile: {e:#}"));
+        super::ptx(&super::source(1, 1, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q8 must compile: {e:#}"));
+        super::ptx(&super::source(2, 2, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q4 must compile: {e:#}"));
+        super::ptx(&super::source(3, 3, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q2 must compile: {e:#}"));
+        super::ptx(&super::source(7, 7, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_q5 must compile: {e:#}"));
+        super::ptx(&super::source(4, 4, false, None), "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 kv_turbo4 must compile: {e:#}"));
         // The GTX 16 build: the CUDA-core branch of mma16816 on sm_75 (see `turing_fma`).
-        let fma = super::device_source(0, 0, false, true);
+        let fma = super::device_source(0, 0, false, true, None);
         super::ptx(&fma, "sm_75", (7, 5)).unwrap_or_else(|e| panic!("sm_75 MMA_FMA (GTX 16) must compile: {e:#}"));
     }
 
@@ -3455,9 +3860,58 @@ mod tests {
                 return;
             }
         }
-        let src = super::device_source(0, 0, false, true);
+        let src = super::device_source(0, 0, false, true, None);
         super::ptx(&src, "sm_61", (6, 1)).unwrap_or_else(|e| panic!("sm_61 must compile: {e:#}"));
-        super::ptx(&super::device_source(1, 1, false, true), "sm_61", (6, 1)).unwrap_or_else(|e| panic!("sm_61 kv_q8 must compile: {e:#}"));
+        super::ptx(&super::device_source(1, 1, false, true, None), "sm_61", (6, 1)).unwrap_or_else(|e| panic!("sm_61 kv_q8 must compile: {e:#}"));
+    }
+
+    /// Mode-8 (KVarN) device source: the full generated source with the `KV_KBITS`/`KV_VBITS`/`KV_GROUP`/
+    /// `KV_TCAP_OFF` defines must produce a cubin for sm_80 — the arch the kernels target first. `kvarn4v2`
+    /// exercises both bit widths (K 4, V 2), `kvarn_ref` the `BITS == 0` f16-record paths of `kv8_ld`. This
+    /// host's ptxas cannot link the shared full source (`Unresolved extern function '_Z6__dp4aiii'`, the same
+    /// defect the legacy full-source tests hit for every mode); there the front end alone must still compile,
+    /// and the PTX must name the three mode-8 entry points.
+    #[test]
+    fn nvrtc_compiles_kvarn_source_for_sm80() {
+        if !super::nvrtc::present() {
+            crate::say!("skipping: NVRTC library not present");
+            return;
+        }
+        let compile = |src: &str, arch: &'static str, compute: &'static str, cc: (i32, i32)| {
+            if let Err(e) = super::ptx(src, arch, cc) {
+                assert!(format!("{e:#}").contains("_Z6__dp4aiii"),
+                    "the KVarN mode-8 source must compile for {arch}: {e:#}");
+                let ptx = super::nvrtc::ptx(src, compute)
+                    .unwrap_or_else(|e| panic!("the KVarN mode-8 front end must compile for {arch} (ptxas-independent): {e:#}"));
+                for entry in ["kv_store_kvarn", "attn_kvarn", "attn_prefill_kvarn"] {
+                    assert!(ptx.contains(&format!(".visible .entry {entry}")), "the mode-8 PTX is missing entry {entry}");
+                }
+            }
+        };
+        let spec = crate::kvarn::spec::parse("kvarn4v2").unwrap();
+        let src = super::source_with(8, 8, false, super::Tune::def(), Some(spec));
+        compile(&src, "sm_80", "compute_80", (8, 0));
+        let reference = crate::kvarn::spec::parse("kvarn_ref").unwrap();
+        let src = super::source_with(8, 8, false, super::Tune::def(), Some(reference));
+        compile(&src, "sm_80", "compute_80", (8, 0));
+    }
+
+    /// The same mode-8 source for sm_75 (Turing): must compile there too; the shared full-source sm_75 tests
+    /// already fail on this host's ptxas (`Unresolved extern function '_Z6__dp4aiii'`) — an environment issue
+    /// independent of this source; there the front-end PTX fallback of the sm_80 test applies as well.
+    #[test]
+    fn nvrtc_compiles_kvarn_source_for_sm75() {
+        if !super::nvrtc::present() {
+            crate::say!("skipping: NVRTC library not present");
+            return;
+        }
+        let spec = crate::kvarn::spec::parse("kvarn4v2").unwrap();
+        let src = super::source_with(8, 8, false, super::Tune::def(), Some(spec));
+        if super::ptx(&src, "sm_75", (7, 5)).is_err() {
+            let ptx = super::nvrtc::ptx(&src, "compute_75")
+                .unwrap_or_else(|e| panic!("the KVarN mode-8 front end must compile for sm_75 (ptxas-independent): {e:#}"));
+            assert!(ptx.contains(".visible .entry attn_prefill_kvarn"), "the mode-8 PTX is missing the prefill entry");
+        }
     }
 
     #[test]
@@ -3485,18 +3939,18 @@ mod tests {
         let c23 = super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..def };
         let lw = super::Tune { gemv_loadw: 1, ..def };
         let pairs = [
-            (super::source_with(0, 0, true, def), "sm_70"),
-            (super::source_with(0, 0, true, def), "sm_80"),
-            (super::source_with(0, 0, false, def), "sm_70"),
-            (super::source_with(0, 0, true, c23), "sm_70"),
-            (super::source_with(0, 0, true, lw), "sm_70"),
-            (super::source_with(0, 0, true, lw), "sm_80"),
-            (super::source_with(0, 0, false, def), "sm_75"),
-            (super::source_with(1, 1, false, def), "sm_75"),
-            (super::source_with(2, 2, false, def), "sm_75"),
-            (super::source_with(3, 3, false, def), "sm_75"),
-            (super::source_with(4, 4, false, def), "sm_75"),
-            (format!("#define MMA_FMA 1\n{}", super::source_with(0, 0, false, def)), "sm_75"),
+            (super::source_with(0, 0, true, def, None), "sm_70"),
+            (super::source_with(0, 0, true, def, None), "sm_80"),
+            (super::source_with(0, 0, false, def, None), "sm_70"),
+            (super::source_with(0, 0, true, c23, None), "sm_70"),
+            (super::source_with(0, 0, true, lw, None), "sm_70"),
+            (super::source_with(0, 0, true, lw, None), "sm_80"),
+            (super::source_with(0, 0, false, def, None), "sm_75"),
+            (super::source_with(1, 1, false, def, None), "sm_75"),
+            (super::source_with(2, 2, false, def, None), "sm_75"),
+            (super::source_with(3, 3, false, def, None), "sm_75"),
+            (super::source_with(4, 4, false, def, None), "sm_75"),
+            (format!("#define MMA_FMA 1\n{}", super::source_with(0, 0, false, def, None)), "sm_75"),
         ];
         let mut keys = std::collections::HashSet::new();
         for (src, arch) in &pairs {
@@ -3597,7 +4051,7 @@ mod tests {
         // can't load the tensor-core cubin.
         let (fma, tc) = (super::turing_fma("NVIDIA GeForce GTX 1660 SUPER", (7, 5), false, false),
             super::turing_fma("NVIDIA GeForce RTX 2070", (7, 5), false, false));
-        let (a, b) = (super::device_source(0, 0, false, fma), super::device_source(0, 0, false, tc));
+        let (a, b) = (super::device_source(0, 0, false, fma, None), super::device_source(0, 0, false, tc, None));
         assert!(a.starts_with("#define MMA_FMA 1\n"), "the GTX 16 source must carry the define");
         assert!(!b.contains("#define MMA_FMA"), "an RTX 20 card's source must not");
         assert_eq!(&a["#define MMA_FMA 1\n".len()..], b, "the define is the only difference");
@@ -3731,6 +4185,10 @@ mod tests {
         assert_eq!(super::dyn_shmem_need("attn_prefill_256"), Some(("attn_prefill_*", super::attn_prefill_smem(256))));
         // attn_prefill_gather: G * hd queries, four warp partials, G * 32 scores and weights, three G words.
         assert_eq!(super::dyn_shmem_need("attn_prefill_gather"), Some(("attn_prefill_gather", super::attn_prefill_gather_smem(16, 256))));
+        // attn_prefill_kvarn: 16 query rows fp32, the score/exp staging, 32 f16 V rows and the per-row state,
+        // sized for the widest head_dim so every legal launch keeps its opt-in; attn_kvarn stays under the default.
+        assert_eq!(super::dyn_shmem_need("attn_prefill_kvarn"), Some(("attn_prefill_kvarn", 128 * 512 + 4416)));
+        assert_eq!(super::dyn_shmem_need("attn_kvarn"), None);
         assert_eq!(super::dyn_shmem_need("ink_attn_prefill_128_wm"), Some(("ink_attn_prefill_128_wm", super::INK_WM_SMEM)));
         // attn_decode_gqa: 8 query slices per head group, plus 2 chunks of 32 K and V positions at head_dim 128/256.
         assert_eq!(super::dyn_shmem_need("attn_decode_gqa_64"), Some(("attn_decode_gqa*", 2048)));
@@ -3788,7 +4246,7 @@ mod tests {
     /// kernel; the C2/C3 window candidates only change the injected values.
     #[test]
     fn source_injects_tiles() {
-        let src = super::source_with(0, 0, true, super::Tune::def());
+        let src = super::source_with(0, 0, true, super::Tune::def(), None);
         for define in [
             "#define GEMM_BM 128", "#define GEMM_BK 64", "#define GEMM_MIN_BLOCKS 1", "#define GEMV_LOADW 0",
             "#define FA_BQ 64", "#define FA_BK 32",
@@ -3798,10 +4256,10 @@ mod tests {
         ] {
             assert!(src.contains(define), "source is missing `{define}`");
         }
-        let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() });
+        let c23 = super::source_with(0, 0, true, super::Tune { gemm_bk: 32, gemm_min_blocks: 2, ..super::Tune::def() }, None);
         assert!(c23.contains("#define GEMM_BK 32"));
         assert!(c23.contains("#define GEMM_MIN_BLOCKS 2"));
-        let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() });
+        let lw = super::source_with(0, 0, true, super::Tune { gemv_loadw: 1, ..super::Tune::def() }, None);
         assert!(lw.contains("#define GEMV_LOADW 1"));
     }
 

@@ -43,6 +43,27 @@ fn kv_replacement_bytes(bytes: usize, cap: usize, new: usize) -> usize {
     bytes / cap * new
 }
 
+/// Mode-8 (KVarN) GPU load gate, one message per unsupported feature: the attention kernels read the records and
+/// the staging ring directly, so every layout the mode-8 path has no twin for is rejected at load with the
+/// feature that triggered it and the two ways out (a legacy `--kv`, or the CPU reference). Pure, so a CPU test
+/// pins each gate's message. `draft` covers an MTP draft head and a standalone `--draft-model` (DFlash, EAGLE3,
+/// an external drafter); the n-gram drafter is guarded where it runs (`verify_run`), not at load.
+pub(super) fn kvarn_gate_msg(swa: bool, sinks: bool, qsa: bool, draft: bool, parallel: bool, host_kv: bool,
+                             llama: bool, hd: usize) -> Option<String> {
+    let hint = "use a legacy --kv (f16, q8, q5, q4, q2, turbo4/3/2) or the CPU reference (omit --gpu)";
+    if swa { return Some(format!("the model has sliding-window attention layers, which the KVarN KV path does not support; {hint}")); }
+    if sinks { return Some(format!("the model has attention sinks, which the KVarN KV path does not support; {hint}")); }
+    if qsa { return Some(format!("the model has a QSA indexer (idx_top_k > 0), which the KVarN KV path does not support; {hint}")); }
+    if draft { return Some(format!("speculative decoding (--mtp / --draft-model) is not supported with a KVarN KV cache; drop the draft head or {hint}")); }
+    if parallel { return Some(format!("--parallel > 1 is not supported with a KVarN KV cache; run one slot a card or {hint}")); }
+    if host_kv { return Some(format!("STRATA_KV_HOST is not supported with a KVarN KV cache (the records are quantized on the host and sealed into VRAM); drop it or {hint}")); }
+    if llama { return Some(format!("--llama-numerics is not supported with a KVarN KV cache; drop it or {hint}")); }
+    if crate::kvarn::spec::KvarnSpec::geometry(hd).is_none() {
+        return Some(format!("head_dim {hd} is outside the KVarN geometry table (64, 128, 256 or 512); {hint}"));
+    }
+    None
+}
+
 /// Aim to leave the full placement margin and 64 MiB slack after allocating the replacements.
 fn kv_growth_shrink(need: usize, free: usize, vram_margin: usize) -> usize {
     need.saturating_add(vram_margin).saturating_sub(free).saturating_add(64 << 20)
@@ -316,16 +337,17 @@ impl Parked {
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
     /// their lengths compare directly; a KV copy holds one row per token of its own state, so what must match is the
     /// per-row width (the two states may hold different numbers of tokens).
-    fn same_shape(&self, other: &Parked) -> bool {
+    /// `kvarn`: the parts are whole mode-8 buffers, so equal lengths are the whole shape test.
+    fn same_shape(&self, other: &Parked, kvarn: bool) -> bool {
         // A state with no tokens holds no rows, so a copy length says nothing about its width.
         if self.ids.is_empty() || other.ids.is_empty() { return false }
         self.parts.len() == other.parts.len()
             && self.parts.iter().zip(&other.parts).all(|(x, y)| {
                 x.slot.len() == y.slot.len() && x.slot.iter().zip(&y.slot).all(|(m, n)| m.len() == n.len())
                     && x.kv.len() == y.kv.len()
-                    && x.kv.iter().zip(&y.kv).all(|(m, n)| m.len() % self.ids.len() == 0
-                        && n.len() % other.ids.len() == 0
-                        && m.len() / self.ids.len() == n.len() / other.ids.len())
+                    && x.kv.iter().zip(&y.kv).all(|(m, n)| if kvarn { m.len() == n.len() }
+                        else { m.len() % self.ids.len() == 0 && n.len() % other.ids.len() == 0
+                            && m.len() / self.ids.len() == n.len() / other.ids.len() })
             })
     }
 }
@@ -985,6 +1007,9 @@ pub struct GpuModel<'a> {
     kv_cap: Vec<usize>,
     /// Positions a growing slot starts with and shrinks back to (`KV_START` or `KV_MIN`).
     kv0: usize,
+    /// The KVarN spec of a mode-8 cache (`None` on every legacy run): the load gates ran against it, the buffer
+    /// sizes and the host seal driver follow it.
+    kv_spec: Option<crate::kvarn::spec::KvarnSpec>,
     /// Per slot (empty when the K/V does not grow): the sliding window its attention sees, 0 for none (`kv_reserve`
     /// opens one when the slot's K/V cannot grow), and the positions the window dropped from the front of its rows.
     /// Position p of a windowed slot is K/V row p - drop; positions stay absolute everywhere else.
@@ -1274,6 +1299,36 @@ impl<'a> GpuModel<'a> {
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let channels = c.ssm_d_inner + 2 * nk * dk;
         let kv = c.n_head_kv * c.head_dim;
+        // Mode 8 (KVarN): the same env the Gpu parsed names the spec; the gates reject every feature the
+        // record/staging kernels have no twin for before anything is allocated. The buffers are sized through
+        // `cuda::kvarn_kv_words` — the trait's `kv_words(n, hd)` cannot factor n = tokens*nkv*hd, which the
+        // mode-8 layout needs — and the attention kernels read the allocated tile capacity from the step
+        // buffer's `2 * TMAX` slot, written here and after each growth.
+        let kv_spec = if crate::cuda::kv_k_mode() == crate::cuda::KV_MODE_KVARN {
+            let spec = crate::kvarn::args::spec_from_env()
+                .with_context(|| "KVarN --kv on the CUDA KV path")?
+                .ok_or_else(|| anyhow::anyhow!("KVarN KV mode selected but the environment names no KVarN spec"))?;
+            if let Some(msg) = kvarn_gate_msg(
+                (0..c.n_layer).any(|il| c.swa.get(il).copied().unwrap_or(false)),
+                c.attn_sinks, c.idx_top_k > 0,
+                m.draft_model.is_some() || k > 0,
+                ns > 1,
+                (0..c.n_layer).any(crate::host_attn::on_host),
+                crate::cuda::llama_numerics(),
+                c.head_dim,
+            ) {
+                bail!("KVarN --kv on the CUDA KV path: {msg}");
+            }
+            crate::say!("cuda KVarN mode 8: spec {}, group {}, K {}b / V {}b, per head-slice record {}/{} B, staging {} B a head, \
+                         records+staging {:.1} MB per 1024 tokens a layer side vs f16 {:.1} MB",
+                spec.name, spec.group, spec.k_bits, spec.v_bits,
+                crate::kvarn::tile::record_bytes(spec.geometry_for(c.head_dim).unwrap().0, spec.group, spec.k_bits, false),
+                crate::kvarn::tile::record_bytes(spec.geometry_for(c.head_dim).unwrap().0, spec.group, spec.v_bits, true),
+                2 * kv * spec.group,
+                (crate::cuda::kvarn_kv_words(&spec, 1024, c.n_head_kv, c.head_dim, false) * 2) as f64 / (1 << 20) as f64,
+                (kv * 1024 * 2) as f64 / (1 << 20) as f64);
+            Some(spec)
+        } else { None };
         // Several slots of a model without experts: each slot's attention KV starts at KV_START positions and doubles
         // when a request needs more (`kv_need`), up to `ctx`, so that short requests do not each hold `ctx` of VRAM.
         // A host-RAM KV layer (STRATA_KV_HOST) keeps its `ctx`: growing allocates in VRAM.
@@ -1338,6 +1393,11 @@ impl<'a> GpuModel<'a> {
                 // (the decode path tests the same conditions), and not with the KV window dropping positions.
                 let cpu_reads = !head && !qsa_layer && !c.attn_sinks && !c.swa.get(il).copied().unwrap_or(false)
                     && !std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0");
+                // Mode 8 sizes through kvarn_kv_words (records + staging); kv_words's (n, hd) cannot express it.
+                let (kw, kwv) = match &kv_spec { Some(s) => (
+                    crate::cuda::kvarn_kv_words(s, kv0, c.n_head_kv, c.head_dim, false),
+                    crate::cuda::kvarn_kv_words(s, kv0, c.n_head_kv, c.head_dim, true)), _ => (
+                    gpu.kv_words(kv0 * kv, c.head_dim), gpu.kv_words_v(kv0 * kv, c.head_dim)) };
                 Mixer::Attn {
                     q: lt(il, "attn_q.weight")?, k: lt(il, "attn_k.weight")?, v: lt(il, "attn_v.weight")?,
                     qn: if c.arch == "minicpm5_moe" { None } else { Some(lt(il, "attn_q_norm.weight")?) },
@@ -1345,8 +1405,8 @@ impl<'a> GpuModel<'a> {
                     gate: if c.arch == "minicpm5_moe" { Some(lt(il, "attn_gate.weight")?) } else { None },
                     o: lt(il, "attn_output.weight")?,
                     sink: if c.attn_sinks { Some(lt(il, "attn_sinks.weight")?) } else { None },
-                    kc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
-                    vc: (0..ns).map(|_| if head { gpu.alloc(gpu.kv_words_v(kv0 * kv, c.head_dim) * 2) } else { kv_alloc(gpu.as_ref(), il, gpu.kv_words_v(kv0 * kv, c.head_dim) * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    kc: (0..ns).map(|_| if head { gpu.alloc(kw * 2) } else { kv_alloc(gpu.as_ref(), il, kw * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
+                    vc: (0..ns).map(|_| if head { gpu.alloc(kwv * 2) } else { kv_alloc(gpu.as_ref(), il, kwv * 2, cpu_reads) }).collect::<anyhow::Result<_>>()?,
                     qsa: if qsa_layer {
                         Some(Qsa {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
@@ -1703,7 +1763,9 @@ impl<'a> GpuModel<'a> {
         }
         let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
-        let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        // +2 ints: the slot at 2 * TMAX carries the mode-8 allocated tile capacity (KV_TCAP_OFF in kernels.cu).
+        let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX + 2)?);
+        if let Some(s) = &kv_spec { gpu.put(&[kv0.div_ceil(s.group) as i32], &step_buf, 2 * TMAX)?; }
         let ple_step = gpu.zeros::<i32>(2)?;
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
@@ -2001,7 +2063,7 @@ impl<'a> GpuModel<'a> {
         }
         crate::say!(
             "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
-            mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
+            mb(free0.saturating_sub(free1)), mb((match &kv_spec { Some(s) => crate::cuda::kvarn_kv_words(s, kv0, c.n_head_kv, c.head_dim, false) + crate::cuda::kvarn_kv_words(s, kv0, c.n_head_kv, c.head_dim, true), _ => gpu.kv_words(kv0 * kv, c.head_dim) + gpu.kv_words_v(kv0 * kv, c.head_dim) }) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             cache.as_ref().map_or(String::new(), |x| if x.mapped() {
@@ -2028,6 +2090,7 @@ impl<'a> GpuModel<'a> {
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
+                      kv_spec,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
@@ -2253,7 +2316,7 @@ impl<'a> GpuModel<'a> {
             let Some(m) = q.next() else { return false };
             let (slot, kv) = (m.slot_lens(), m.kv_bufs());
             slot.len() == c.slot.len() && slot.iter().zip(&c.slot).all(|(&b, d)| b == d.len())
-                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == b.len() / r * n)
+                && kv.len() == c.kv.len() && kv.iter().zip(&c.kv).all(|((b, r), d)| d.len() == self.kv_snap_len(b, *r, n))
         })
     }
 
@@ -2429,6 +2492,9 @@ impl<'a> GpuModel<'a> {
         if self.windowed(s) { return Ok(()) }
         let e = match self.kv_need(s, upto) { Ok(()) => return Ok(()), Err(e) => e };
         if !e.is::<KvNoRoom>() || self.next.is_some() || !self.rpc.is_empty() { return Err(e) }
+        // A mode-8 cache cannot window: its rows are records plus a staging ring indexed by position, not rows
+        // a `kv_shift` could drop. The growth error stands.
+        if self.kv_spec.is_some() { return Err(e) }
         // The window drops the first positions, BOS and the system prompt with them: only when asked for.
         if !self.kv_window_on { return Err(e) }
         // Vulkan's QSA kernels have no window offset: a sparse-attention model there keeps the out-of-VRAM error.
@@ -2499,6 +2565,50 @@ impl<'a> GpuModel<'a> {
             return Err(KvNoRoom(format!("no VRAM to grow a slot's KV cache to {new} positions (test)")).into());
         }
         let (g, cap) = (&*self.gpu, self.kv_cap[s]);
+        // Mode 8: the size is not linear in the capacity (records scale with ceil(cap/group), staging is fixed),
+        // and a raw byte copy would move no record — the [head][slice][tile] stride changes with the tile
+        // capacity — so each (head, slice) record run and the staging ring are copied separately, and the step
+        // buffer's tile-capacity slot is rewritten for the kernels.
+        if let Some(spec) = &self.kv_spec {
+            let c = &self.m.cfg;
+            let (hd, nkv) = (c.head_dim, c.n_head_kv);
+            let (rd, slices) = spec.geometry_for(hd).expect("the load gates checked head_dim");
+            let group = spec.group;
+            let (tiles_old, tiles_new) = (cap.div_ceil(group), new.div_ceil(group));
+            let words = |value: bool| crate::cuda::kvarn_kv_words(spec, new, nkv, hd, value);
+            let alloc = |value: bool| -> anyhow::Result<Buf> {
+                g.alloc(words(value) * 2).map_err(|e| KvNoRoom(format!(
+                    "no VRAM to grow a slot's KV cache to {new} positions (lower --parallel or --ctx): {e:#}")).into())
+            };
+            let fresh: Vec<Buf> = self.layers.iter().filter_map(|l| match &l.mixer {
+                Mixer::Attn { .. } => Some([alloc(false), alloc(true)]),
+                _ => None,
+            }).flatten().collect::<anyhow::Result<_>>()?;
+            g.sync()?;
+            let rec = |value: bool| crate::kvarn::tile::record_bytes(rd, group, if value { spec.v_bits } else { spec.k_bits }, value) / 2;
+            let mut it = fresh.into_iter();
+            for l in self.layers.iter_mut() {
+                if let Mixer::Attn { kc, vc, .. } = &mut l.mixer {
+                    let (nk, nv) = (it.next().unwrap(), it.next().unwrap());
+                    for (b, nb, value) in [(&mut kc[s], nk, false), (&mut vc[s], nv, true)] {
+                        if keep {
+                            let (rw, stage) = (rec(value), nkv * group * hd);
+                            let (old_recs, new_recs) = (nkv * slices * tiles_old * rw, nkv * slices * tiles_new * rw);
+                            for hs in 0..nkv * slices {
+                                let (from, to) = ((hs * tiles_old) * rw, (hs * tiles_new) * rw);
+                                g.dtod(b, from * 2, &nb, to * 2, tiles_old.min(tiles_new) * rw * 2)?;
+                            }
+                            g.dtod(b, old_recs * 2, &nb, new_recs * 2, stage * 2)?;
+                        }
+                        *b = nb;
+                    }
+                }
+            }
+            self.kv_cap[s] = new;
+            g.put(&[tiles_new as i32], &self.step_buf, 2 * TMAX)?;
+            g.sync()?;
+            return g.graph_clear();
+        }
         let grow = |this: &Self| -> anyhow::Result<Vec<Buf>> {
             let mut fresh = vec![];
             for l in this.layers.iter().chain(this.mtp.as_ref().map(|h| &h.layer)) {
@@ -2549,6 +2659,66 @@ impl<'a> GpuModel<'a> {
 
     /// Positions the current slot's attention KV holds.
     fn kv_rows(&self) -> usize { self.kv_cap.get(self.cur).copied().unwrap_or(self.ctx) }
+
+    /// Host seal of the completed token group `tile` into one layer's mode-8 records: wait for the device,
+    /// download the staging ring (it holds exactly the group's rows — the ring invariant the group-aligned
+    /// `kv_store` splits keep), quantize one record per (head, slice, side) with `kvarn::tile::store_tile`
+    /// unrotated at the reference Sinkhorn iterations (rayon across the records; each is independent, so the
+    /// result is deterministic), and upload each at its `[head][slice][tile]` offset. The next attention launch
+    /// is stream-ordered behind the uploads. No device Sinkhorn: the host quantizer is the same code the CPU
+    /// reference and the EXL3 pool seal with.
+    fn kvarn_seal_group(&self, spec: &crate::kvarn::spec::KvarnSpec, kc: &Buf, vc: &Buf, tile: usize) -> anyhow::Result<()> {
+        let c = &self.m.cfg;
+        let (hd, nkv) = (c.head_dim, c.n_head_kv);
+        let (rd, slices) = spec.geometry_for(hd).expect("the load gates checked head_dim");
+        let group = spec.group;
+        let tiles_cap = self.kv_rows().div_ceil(group);
+        let g = &self.gpu;
+        g.sync()?;  // the group's staging rows are complete on the device
+        let rec_k = crate::kvarn::tile::record_bytes(rd, group, spec.k_bits, false);
+        let rec_v = crate::kvarn::tile::record_bytes(rd, group, spec.v_bits, true);
+        let stage = nkv * group * hd;  // u16 words of one side's ring
+        let kr = g.get::<u16>(kc, nkv * slices * tiles_cap * rec_k / 2, stage)?;
+        let vr = g.get::<u16>(vc, nkv * slices * tiles_cap * rec_v / 2, stage)?;
+        // (head, slice, side) of every record; V records transpose the storage orientation (tile.rs record_dims).
+        let jobs: Vec<(usize, usize, bool)> = (0..nkv).flat_map(|h| {
+            (0..slices).map(move |s| (h, s, false)).chain((0..slices).map(move |s| (h, s, true)))
+        }).collect();
+        use rayon::prelude::*;
+        let recs: Vec<Vec<u8>> = jobs.par_iter().map(|&(h, s, value)| {
+            let bits = if value { spec.v_bits } else { spec.k_bits };
+            let mut tile_f = vec![0f32; if value { group * rd } else { rd * group }];
+            for r in 0..group {
+                let base = (h * group + r) * hd + s * rd;
+                for f in 0..rd {
+                    let x = half::f16::from_bits(if value { vr[base + f] } else { kr[base + f] }).to_f32();
+                    if value { tile_f[r * rd + f] = x; } else { tile_f[f * group + r] = x; }
+                }
+            }
+            crate::kvarn::tile::store_tile(&tile_f, rd, group, bits, value, crate::kvarn::spec::SINKHORN_ITERS, false)
+        }).collect();
+        for ((h, s, value), rec) in jobs.iter().zip(&recs) {
+            let (bytes, dst) = if *value { (rec_v, vc) } else { (rec_k, kc) };
+            let at = 2 * ((h * slices + s) * tiles_cap + tile) * (bytes / 2);
+            g.put(rec, dst, at)?;
+        }
+        Ok(())
+    }
+
+    /// Seal the token groups the forward that stored [pos, pos + nt) completed — at most one: a decode step, or
+    /// a verify whose batch does not cross a group boundary (`verify_run` rejects one that would), completes only
+    /// the group its last token ends. Runs where the logits readback has already waited for the device.
+    fn kvarn_seal_steps(&self, nt: usize) -> anyhow::Result<()> {
+        let Some(spec) = &self.kv_spec else { return Ok(()) };
+        let group = spec.group;
+        let (from, to) = (crate::cuda::kvarn_sealed_tokens(self.pos, group) / group,
+                          crate::cuda::kvarn_sealed_tokens(self.pos + nt, group) / group);
+        for l in &self.layers {
+            let Mixer::Attn { kc, vc, .. } = &l.mixer else { continue };
+            for tile in from..to { self.kvarn_seal_group(spec, &kc[self.cur], &vc[self.cur], tile)?; }
+        }
+        Ok(())
+    }
 
     /// One decode step for each of up to `STEP_ROWS` distinct slots in one forward (each weight read once): `rows` holds
     /// (slot, token, whether to return its logits). Returns per row the greedy next token (argmax, first on ties) and
@@ -3135,6 +3305,16 @@ impl<'a> GpuModel<'a> {
         let nt = tokens.len();
         if !(1..=self.tmax()).contains(&nt) { bail!("verify: {nt} tokens (1 to {})", self.tmax()); }
         if self.pos + nt > self.ctx { bail!("context full ({} tokens; raise --ctx)", self.ctx); }
+        // Mode 8: a multi-token batch that crosses a record-group boundary would read staging rows its own later
+        // tokens overwrite (the ring holds one group), and the completed group could no longer be sealed from it.
+        // The load gates reject the MTP/draft sources; this leaves the n-gram drafter, which main arms after load.
+        if let Some(spec) = &self.kv_spec {
+            let group = spec.group;
+            anyhow::ensure!(nt == 1 || self.pos / group == (self.pos + nt - 1) / group,
+                "KVarN KV cache: a speculative batch of {nt} tokens crosses a {group}-token record-group boundary \
+                 (position {}); disable speculation (--mtp / --draft-model / n-gram --spec) or use a legacy --kv",
+                self.pos);
+        }
         self.kv_room(nt)?;
         self.dflash_commit_ctx()?;
         let seq = self.begin_seq();
@@ -3325,6 +3505,13 @@ impl<'a> GpuModel<'a> {
             .collect()
     }
 
+    /// Bytes one attention cache side's snapshot of `n` tokens holds: `n` rows of a legacy cache, or the whole
+    /// mode-8 buffer (records plus the staging ring — the sealed count is position-derived, so records past the
+    /// state are never read; the copy just carries them along).
+    fn kv_snap_len(&self, b: &Buf, rows: usize, n: usize) -> usize {
+        if self.kv_spec.is_some() { b.len() } else { b.len() / rows * n }
+    }
+
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
@@ -3336,7 +3523,7 @@ impl<'a> GpuModel<'a> {
         let mut size = 0;
         let mut p = Some(self);
         while let Some(q) = p {
-            size += q.kv_bufs().iter().map(|(b, r)| b.len() / r * n).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
+            size += q.kv_bufs().iter().map(|(b, r)| q.kv_snap_len(b, *r, n)).sum::<usize>() + q.slot().iter().map(|b| b.len()).sum::<usize>();
             p = q.next.as_deref();
         }
         if size > cap {
@@ -3348,7 +3535,7 @@ impl<'a> GpuModel<'a> {
         while let Some(q) = p {
             let g = &q.gpu;
             let slot = q.slot().iter().map(|b| g.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
-            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, b.len() / r * n)).collect::<anyhow::Result<_>>()?;
+            let kv = q.kv_bufs().iter().map(|(b, r)| g.get::<u8>(b, 0, q.kv_snap_len(b, *r, n))).collect::<anyhow::Result<_>>()?;
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
@@ -3359,8 +3546,9 @@ impl<'a> GpuModel<'a> {
         // A system-prompt state stays when a longer conversation that starts with it is parked. Only a state of the
         // same shape is replaced or shadowed: a state parked with the draft head aside must not drop the one parked
         // with it, which a later text prompt can still use.
-        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk) && old.owner == pk.owner && old.ids == pk.ids);
-        self.parked.retain(|old| !(old.same_shape(&pk) && old.owner == pk.owner
+        let kvarn = self.kv_spec.is_some();
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.same_shape(&pk, kvarn) && old.owner == pk.owner && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.same_shape(&pk, kvarn) && old.owner == pk.owner
             && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         let (mut dropped, mut total) = (0, self.parked.iter().map(Parked::bytes).sum::<usize>());
@@ -5404,7 +5592,10 @@ impl<'a> GpuModel<'a> {
                         mv(o, rot("att", nh * hd, 0)?, nh * hd, "mix", ne)?;
                     } else {
                     // The fused kernel turns by `step`, a row under a window: there RoPE takes the positions in `rope`.
-                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 {
+                    // Mode 8 keeps the fused store off: `rms_norm_rope`'s cache append writes contiguous rows,
+                    // while the staging ring needs slots, so the plain kv_store path (routed to kv_store_kvarn)
+                    // stores them — the same shape the mrope/image branches below already take.
+                    if use_rope && self.rope_offset == 0 && !self.mrope && kw == 0 && self.kv_spec.is_none() {
                         g.batch(&mut || g.rms_norm_rope_qk(p("qg"), qs, qn.ptr, p("q"), nt * nh, nh, p("kraw"), kn.ptr, p("k"), nt * nkv, nkv,
                                                            hd, eps, c.n_rot, step, c.rope_base, p("v"), kc[self.cur].addr(), vc[self.cur].addr()))?;
                     } else {
@@ -5818,6 +6009,9 @@ impl<'a> GpuModel<'a> {
     }
 
     fn after_forward(&mut self, nt: usize) -> anyhow::Result<()> {
+        // Mode 8: seal the token groups this forward completed before the position advances (the logits readback
+        // has already waited for the device; the next attention launch is stream-ordered behind the uploads).
+        self.kvarn_seal_steps(nt)?;
         self.pos += nt;
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = nt;
@@ -5872,6 +6066,28 @@ mod tests {
     use crate::gguf::Gguf;
     use crate::model::Model;
     use crate::quant::GgmlType;
+
+    /// Each mode-8 load gate names the feature that rejected the model, and a clean dense model passes them all.
+    #[test]
+    fn kvarn_gates_name_the_offending_feature() {
+        let (swa, sinks, qsa, draft, par, host, llama) = (false, false, false, false, false, false, false);
+        assert_eq!(super::kvarn_gate_msg(swa, sinks, qsa, draft, par, host, llama, 128), None);
+        for hd in [64usize, 128, 256, 512] {
+            assert_eq!(super::kvarn_gate_msg(swa, sinks, qsa, draft, par, host, llama, hd), None, "hd={hd}");
+        }
+        let check = |msg: Option<String>, want: &str| {
+            let m = msg.unwrap_or_else(|| panic!("the gate must reject {want}"));
+            assert!(m.contains(want) && m.contains("legacy --kv") && m.contains("CPU reference"), "{m}");
+        };
+        check(super::kvarn_gate_msg(true, sinks, qsa, draft, par, host, llama, 128), "sliding-window");
+        check(super::kvarn_gate_msg(swa, true, qsa, draft, par, host, llama, 128), "attention sinks");
+        check(super::kvarn_gate_msg(swa, sinks, true, draft, par, host, llama, 128), "QSA");
+        check(super::kvarn_gate_msg(swa, sinks, qsa, true, par, host, llama, 128), "speculative decoding");
+        check(super::kvarn_gate_msg(swa, sinks, qsa, draft, true, host, llama, 128), "--parallel");
+        check(super::kvarn_gate_msg(swa, sinks, qsa, draft, par, true, llama, 128), "STRATA_KV_HOST");
+        check(super::kvarn_gate_msg(swa, sinks, qsa, draft, par, host, true, 128), "--llama-numerics");
+        check(super::kvarn_gate_msg(swa, sinks, qsa, draft, par, host, llama, 96), "head_dim 96");
+    }
 
     /// PLE tiled in slices (`STRATA_PLE_TILE`) gives the bits of the untiled block on the same input, and the conv
     /// ring state carries across the slice boundary.
@@ -5971,13 +6187,13 @@ mod tests {
             parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
                 kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
         let base = parked(10, &[4], &[80]);
-        assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
-        assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
-        assert!(!base.same_shape(&parked(10, &[4], &[160])), "a wider KV row is another shape");
-        assert!(!base.same_shape(&parked(10, &[8], &[80])), "a longer slot buffer is another shape");
-        assert!(!base.same_shape(&parked(20, &[4], &[85])), "a copy that is not a whole row has no width");
-        assert!(!base.same_shape(&parked(0, &[4], &[])), "a state with no tokens is not a shape");
-        assert!(!base.same_shape(&parked(0, &[], &[])), "neither is one compared with an empty other");
+        assert!(base.same_shape(&parked(20, &[4], &[160]), false), "the same row width at twice the tokens is one shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[80, 80]), false), "a KV buffer the head set aside changes the shape");
+        assert!(!base.same_shape(&parked(10, &[4], &[160]), false), "a wider KV row is another shape");
+        assert!(!base.same_shape(&parked(10, &[8], &[80]), false), "a longer slot buffer is another shape");
+        assert!(!base.same_shape(&parked(20, &[4], &[85]), false), "a copy that is not a whole row has no width");
+        assert!(!base.same_shape(&parked(0, &[4], &[]), false), "a state with no tokens is not a shape");
+        assert!(!base.same_shape(&parked(0, &[], &[]), false), "neither is one compared with an empty other");
         // The widths are compared by dividing, so no product of two lengths can wrap into a false equality. Both
         // lengths are real allocations, so a wrap would need an allocation no machine has; the division is what keeps
         // that from being the reason the check holds.
