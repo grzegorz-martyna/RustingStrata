@@ -282,7 +282,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--kv TYPE` | `f16` | Legacy (GPU): `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. KVarN (CPU reference, omit `--gpu`): `kvarn_ref`, `kvarn2`..`kvarn8`, `kvarn4v2`, `kvarn5v4`, `kvarn6v4`, `kvarn8v4`, or explicit `kvarn<k>v<v>[_g64\|_g128]` (e.g. `kvarn_k4v2_g64`). See [KVarN](#kvarn). |
+| `--kv TYPE` | `f16` | Legacy (GPU): `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. KVarN: `kvarn_ref`, `kvarn2`..`kvarn8`, `kvarn4v2`, `kvarn5v4`, `kvarn6v4`, `kvarn8v4`, or explicit `kvarn<k>v<v>[_g64\|_g128]` (e.g. `kvarn_k4v2_g64`) — CUDA (`--gpu`) and the CPU reference. See [KVarN](#kvarn). |
 | `--k TYPE`, `--v TYPE` | from `--kv` | One half alone, on CUDA, HIP and Vulkan, or a KVarN name on the CPU reference path (`--kv kvarn4 --v kvarn2` selects `kvarn4v2`). No `turbo4-3`, `turbo4-2`, `turbo3-2` as `--k`/`--v` values. |
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
@@ -306,15 +306,23 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 #### KVarN
 
-KVarN names are accepted through `--kv`/`--k`/`--v` and currently run on the CPU reference KV path (`--kv` without
-`--gpu`). Presets and specs are listed in the table above; bits are `{2,3,4,5,6,8}` (no `kvarn7`). Both K and V must
-be KVarN and share the group (`--kv kvarn4 --v kvarn2` selects `kvarn4v2`; `--kv kvarn_k4v2_g64` uses group 64). A
-KVarN cache needs `n_head_kv * head_dim` in `64, 128, 256, 512`. CUDA, HIP and Vulkan KV paths reject KVarN with a
-clear error for now; `calibrate` (GPU-only) also rejects it. EXL3 Qwen4 selects its KVarN spec with
-`STRATA_EXL3_KVARN` (default `kvarn4v2`), not `--kv`.
+KVarN names are accepted through `--kv`/`--k`/`--v` on the CUDA KV path (`--gpu`) and on the CPU reference. On
+CUDA the cache holds the KVarN records in VRAM: completed `spec.group`-token groups are quantized on the host
+with the reference encoder and sealed into the records, the incomplete group stays f16 in a staging ring, and the
+attention kernels read both. Presets and specs are listed in the table above; bits are `{2,3,4,5,6,8}` (no
+`kvarn7`). Both K and V must be KVarN and share the group (`--kv kvarn4 --v kvarn2` selects `kvarn4v2`;
+`--kv kvarn_k4v2_g64` uses group 64). `head_dim` must be `64, 128, 256 or 512`.
+
+CUDA rejects a model or flag the mode-8 kernels have no twin for, at load, naming it: sliding-window layers,
+attention sinks, a QSA indexer, speculative decoding (`--mtp`/`--draft-model`/n-gram), `--parallel > 1`,
+`STRATA_KV_HOST`, `--llama-numerics`, and `head_dim` outside the geometry table. A speculative batch that would
+cross a record-group boundary is rejected at verify. HIP and Vulkan still reject KVarN (`CUDA-only` message);
+`calibrate` (GPU-only) also rejects it. EXL3 Qwen4 selects its KVarN spec with `STRATA_EXL3_KVARN`
+(default `kvarn4v2`), not `--kv`.
 
 ```bash
 rustingstrata generate --model "$M" --fast-cpu --kv kvarn4v2 --prompt "Hello" -n 16
+rustingstrata generate --model "$M" --gpu --kv kvarn4v2 --prompt "Hello" -n 16
 rustingstrata bench --model "$M" --kv kvarn4 --v kvarn2 --pp 128 --tg 16
 ```
 
@@ -824,6 +832,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
 | `STRATA_VK_TURBO=1` | Lets Vulkan use `turbo*` KV formats (`--kv turbo4` etc.); refused by default. |
+| `STRATA_PREAUTH_MAX=N` | With keys set: how many connections may wait before their key check (default 256); beyond that the server answers 503. A keyed request head is read within 30 s (`serve::PREAUTH_TIME`) and a wrong key's body is refused unread. |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

@@ -6,7 +6,7 @@ Status (updated 2026-12-31, after the fork wrap-up):
 |---|---|---|
 | 1. `serve::gone()` `O_NONBLOCK` race | Critical | **Fixed** in `src/serve.rs`: non-blocking `recv(MSG_PEEK \| MSG_DONTWAIT)` probe on Unix (never changes the socket mode), old probe kept only for non-Unix; `libc` added as a Unix dependency; 5 `gone_tests`. |
 | 2. safetensors `weight_map` shard path traversal | High | **Fixed** in `src/exl3/safetensors.rs`: `validate_shard_name` + `confine_to_checkpoint` for index shards, index file, sidecars and scanned shards; 11 new tests. Residual: TOCTOU (confinement canonicalizes before opening). |
-| 3. Pre-auth buffering/thread exhaustion | High | **Open** — not addressed; tracked as item 3 of the fork ROADMAP. |
+| 3. Pre-auth buffering/thread exhaustion | High | **Fixed** in `src/serve.rs` + `src/main.rs`: the request head is read first and the key is checked before any body byte is buffered (401, `Connection: close`, drain); keyed heads get a 30 s `PREAUTH_TIME` and `STRATA_PREAUTH_MAX` (default 256) bounds pre-auth connections with a 503. Bodyless unauthenticated heads keep flowing to the arms (the page, `/health`, preflights stay key-less). 11 tests. |
 
 The original review text below is kept for reference (line numbers are from the review checkout).
 
@@ -131,7 +131,7 @@ canonicalize the checkpoint directory plus shard path to ensure the result is in
 
 **Severity:** High
 
-**Status:** Open.
+**Status:** Fixed (see the table above).
 
 **Title:** Unauthenticated connections are fully buffered and each gets its own thread before any key check;
 with the default unlimited `--max-waiting`, strangers can hold unbounded memory/threads and even with a limit

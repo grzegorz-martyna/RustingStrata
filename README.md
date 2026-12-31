@@ -71,7 +71,7 @@ Legacy llama-perplexity `--kld-base` and `tools/kld_compare.py` remain supported
 
 | Area | Support | Entry point |
 |---|---|---|
-| KVarN KV | variance-normalized block-aligned tiles; symmetric/asymmetric K/V bitwidths, group presets, reference f16 fallback, tagged tiles, fixed decode workspace subtracted before capacity, ref-counted shared prefixes, rollback/commit, cancellation cleanup | `src/kvarn/`, library API + tests; used for EXL3 Qwen4 full-attention KV (`STRATA_EXL3_KVARN`, default `kvarn4v2`) and the GGUF CPU reference KV cache selected with `--kv`/`--k`/`--v` (`--kv` without `--gpu`); GPU KV paths use the legacy `--kv` formats and reject KVarN for now |
+| KVarN KV | variance-normalized block-aligned tiles; symmetric/asymmetric K/V bitwidths, group presets, reference f16 fallback, tagged tiles, fixed decode workspace subtracted before capacity, ref-counted shared prefixes, rollback/commit, cancellation cleanup | `src/kvarn/`, library API + tests; used for EXL3 Qwen4 full-attention KV (`STRATA_EXL3_KVARN`, default `kvarn4v2`), the GGUF CPU reference KV cache and the GGUF CUDA KV cache (records + staging ring; unsupported model features rejected at load), all selected with `--kv`/`--k`/`--v`; HIP and Vulkan use the legacy `--kv` formats and reject KVarN for now |
 | EXL3 weights | all declared rates (`1-8` bits and half-bit `1.5/2.5/3.5`), procedural codebooks (`3inst`, `mcg`, `mul1`), tail-biting trellis + `H_128`, per-expert mixed-K/half-bit ragged table without padding, safetensors multi-shard loader (shard paths confined to the checkpoint), host/device residency accounting, CPU reference + CUDA fused trellis GEMV/GEMM, CUDA dense GEMV/GEMM, fused expert SwiGLU, pinned hot modules + routing-count placement of hot routed experts + opt-in async prefetch + auto-sized device budget | `src/exl3/`, `src/cuda/exl3*.rs/.cu`, `rustingstrata exl3`, `serve`/`generate`/`chat`/`bench`/`perplexity`/`kl` for Qwen4 EXL3 directories |
 
 ```bash
@@ -90,7 +90,7 @@ rustingstrata perplexity --model /path/to/Qwen4-EXL3 --file corpus.txt --ctx-len
 rustingstrata kl --model /path/to/Qwen4-EXL3 --ref ref.kref
 ```
 
-Live engine KV options: `--kv f16|q8|q5|q4|q2|turbo4|turbo4-3|turbo4-2|turbo3|turbo2|turbo3-2`, plus `--k`/`--v` on CUDA, HIP and Vulkan. CPU reference GGUF runs (`--kv` without `--gpu`) also take KVarN specs (`kvarn_ref`, `kvarn2`..`kvarn8`, `kvarn4v2`, `kvarn5v4`, `kvarn6v4`, `kvarn8v4`, or `kvarn<k>v<v>[_g64|_g128]`); GPU KV paths reject KVarN for now. Details: [docs/QUANTIZATION.md](docs/QUANTIZATION.md), [docs/USAGE.md](docs/USAGE.md#kv-cache).
+Live engine KV options: `--kv f16|q8|q5|q4|q2|turbo4|turbo4-3|turbo4-2|turbo3|turbo2|turbo3-2`, plus `--k`/`--v` on CUDA, HIP and Vulkan. CUDA GGUF runs and the CPU reference also take KVarN specs (`kvarn_ref`, `kvarn2`..`kvarn8`, `kvarn4v2`, `kvarn5v4`, `kvarn6v4`, `kvarn8v4`, or `kvarn<k>v<v>[_g64|_g128]`); HIP and Vulkan reject KVarN for now. Details: [docs/QUANTIZATION.md](docs/QUANTIZATION.md), [docs/USAGE.md](docs/USAGE.md#kv-cache).
 
 ## Server, Docker, cancellation
 

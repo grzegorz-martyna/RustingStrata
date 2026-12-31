@@ -91,6 +91,12 @@ port.
 | Whole request, headers and body | 120 s | is refused |
 | `--max-per-key`, open requests of a customer key | no limit | gets `429 Too Many Requests`, `Retry-After: 1`, type `rate_limit_error` |
 | `--max-waiting`, open connections | no limit | gets `503 Service Unavailable`, `Retry-After: 2` |
+| `STRATA_PREAUTH_MAX`, connections before their key check | 256 | gets `503 Service Unavailable`, `Retry-After: 2` |
+
+- With keys set, a request's head is read within 30 s and the key is checked before any body byte is buffered:
+  a wrong key's body is refused unread with the same `401` the arms always sent, so a stranger cannot hold a
+  body's worth of memory or a `--max-waiting` place. Bodyless unauthenticated heads (the page, `/health`, a
+  preflight) still reach their routes.
 
 - Set `--max-tokens`. Without it a reply may run until the context is full and hold the server for minutes. It is
   also the length when a request asks for none.

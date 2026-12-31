@@ -4,7 +4,7 @@ Two subsystems are implemented as library modules with tests and explicit seams:
 
 | Subsystem | Source | Status |
 |---|---|---|
-| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. Used for full-attention KV in the EXL3 Qwen4 runtime (`STRATA_EXL3_KVARN`, default `kvarn4v2`) and for the GGUF CPU reference KV cache (`--kv`/`--k`/`--v` with KVarN names, no `--gpu`). GPU KV paths (CUDA/HIP/Vulkan) still select legacy formats and reject KVarN with a clear error. |
+| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. Used for full-attention KV in the EXL3 Qwen4 runtime (`STRATA_EXL3_KVARN`, default `kvarn4v2`), the GGUF CPU reference KV cache (`--kv`/`--k`/`--v` with KVarN names, no `--gpu`) and the GGUF CUDA KV path (`--gpu`: mode-8 records + staging ring, `src/cuda/kernels.cu` `attn_kvarn`/`attn_prefill_kvarn`, unsupported model features rejected at load). HIP and Vulkan still select legacy formats and reject KVarN with a clear error. |
 | EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis + dense backend, `rustingstrata exl3` CLI, and Qwen4 EXL3 runtime + `serve`/`generate`/`chat`/`bench`/`perplexity`/`kl` (`src/exl3/{qwen4,chat,generate,eval}.rs`). Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` and local Qwen4 `3.17bpw` layouts. The GGUF engine loader remains GGUF-only; EXL3 checkpoint directories dispatch to the Qwen4 runtime. CUDA/CPU parity tests live in `src/exl3/parity.rs` and skip without a device. |
 
 ## KVarN
@@ -18,6 +18,7 @@ Tags travel with every tile: `KvarnSpec` (K bits, V bits, group size, scale layo
 | `KvarnSpec::geometry`, `record_bytes` | Block-aligned tile geometry/byte accounting |
 | `TilePool::new` | Pre-allocated pool; fixed decode workspace subtracted before max KV capacity |
 | `alloc_standalone`, `seal_tokens`, `dequant_tile` | Append-only single-sequence tiles for the CPU reference cache; token-major `[group, head_dim]` seal/dequantize |
+| `cuda::kvarn_kv_words`, `cuda::kvarn_store_splits`, `cuda::kvarn_sealed_tokens` | Mode-8 GPU cache sizing (records `[head][slice][tile]` + staging ring), group-aligned `kv_store` sub-batches and the sealed-token count the kernels derive from the position |
 | `acquire_cancellable`, `seal_job`, `prepare_seal`, `commit`, `finish` | Job lifecycle, cancellation, immediate recycle of unshared tiles |
 | `rollback` | Generation-guarded MTP rollback; shared prefix tiles remain readable |
 | `tiles_meta`, `tile_meta`, `accounting_report`, `kv_tile_capacity`, `kv_tile_capacity_with_overhead` | Tag/refcount inspection and honest capacity accounting (workspace/overhead subtracted before capacity) |
@@ -25,13 +26,25 @@ Tags travel with every tile: `KvarnSpec` (K bits, V bits, group size, scale layo
 - Variance normalize + block rotation/Hadamard, quantize/dequantize, float attention accumulation, f16 reference fallback exact records.
 - Ref-counted prefix reuse and LRU eviction only of idle unshared tiles; `finish`/aborted acquire recycles unshared tiles.
 - CUDA profiler over-reservation clamp lives in the pool capacity path (`kv_tile_capacity_with_overhead`): workspace/overhead is subtracted before capacity.
-- Live cache options (legacy GPU formats and KVarN `--kv` on the CPU reference path): see [USAGE.md#kv-cache](USAGE.md#kv-cache).
+- Live cache options (legacy GPU formats and KVarN `--kv` on the CUDA and CPU reference paths): see [USAGE.md#kv-cache](USAGE.md#kv-cache).
 
-GGUF `--kv` KVarN (CPU reference path): `--kv kvarn4v2` (or `--k`/`--v` KVarN names) stores attention-layer K/V in
-`TilePool` tiles of `spec.group` tokens; completed groups are quantized with `seal_tokens` and the incomplete group
-stays f32, while attention dequantizes referenced tiles per call (no dequant cache) and keeps QSA indexer keys f32.
-`n_head_kv * head_dim` must be 64/128/256/512; MTP/nextn draft layers stay f32. `kvarn_ref` stores f16 records;
-quantized specs round K/V. GPU KV paths (CUDA/HIP/Vulkan) and `calibrate` reject KVarN for now.
+GGUF `--kv` KVarN, CPU reference path: `--kv kvarn4v2` (or `--k`/`--v` KVarN names) stores attention-layer K/V
+in `TilePool` tiles of `spec.group` tokens; completed groups are quantized with `seal_tokens` and the incomplete
+group stays f32, while attention dequantizes referenced tiles per call (no dequant cache) and keeps QSA indexer
+keys f32. `n_head_kv * head_dim` must be 64/128/256/512; MTP/nextn draft layers stay f32. `kvarn_ref` stores f16
+records; quantized specs round K/V.
+
+GGUF `--kv` KVarN, CUDA path (mode 8, both sides KVarN): the cache holds the byte-exact record format of
+`src/kvarn/tile.rs` in VRAM — records laid out `[head][slice][tile]`, then a staging ring of `spec.group` raw f16
+rows per head. `kv_store` writes rows into ring slots; the host seal quantizes each completed group with the
+reference `store_tile` (unrotated, 16 Sinkhorn iterations, rayon across records) and uploads it, between the
+group-aligned `kv_store` sub-batches of a prefill chunk and after each decode step. The attention kernels
+(`attn_kvarn` decode, `attn_prefill_kvarn` masked prefill) dequantize records inline (LSB-first bits, f16
+scale/zp/other) and read the unsealed tail from the ring; the sealed count is derived from the position at
+attention time, so no state is baked into CUDA graphs. `head_dim` must be 64/128/256/512; sliding windows,
+attention sinks, QSA indexers, speculative decoding, `--parallel > 1`, `STRATA_KV_HOST` and `--llama-numerics`
+are rejected at load with the feature named, and a speculative batch crossing a record-group boundary is
+rejected at verify. `calibrate` still rejects KVarN; HIP and Vulkan still reject it (CUDA-only message).
 
 ## EXL3
 

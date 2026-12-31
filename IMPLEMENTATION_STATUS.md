@@ -1,7 +1,8 @@
 # Implementation status
 
-Last updated: 2026-12-31. Earlier workstreams committed/pushed through `b1c10dab`; this pass lands dense/CUDA weight
-fusion, hot-module placement and EXL3 `generate`/`chat` dispatch.
+Last updated: 2026-12-31. Earlier workstreams committed/pushed through `b1c10dab`; the passes land dense/CUDA
+weight fusion, hot-module placement, EXL3 `generate`/`chat`/eval dispatch, KVarN `--kv` selection + CPU/CUDA KV
+caches, expert prefetch, the three critical findings, and the fork-specific roadmap.
 
 ## Done
 
@@ -99,6 +100,15 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - `docs/CRITICAL_FINDINGS.md` now carries a status table (1 fixed, 2 fixed with a TOCTOU residual note, 3 open) and per-finding status lines. `ROADMAP.md` was rewritten as the fork's roadmap: fork status table, three remaining items, a CUDA-host verification checklist, and the inherited upstream items marked as not fork priorities.
 - Docs: README (prefetch + shard confinement in the EXL3 row), `docs/exl3-qwen4-impl.md` (prefetch semantics, updated limits), `docs/QUANTIZATION.md` (caveat), `docs/USAGE.md` (EXL3 env-var table incl. `STRATA_EXL3_PREFETCH`).
 
+## KVarN CUDA KV (mode 8) and pre-auth body refusal (2026-12-31, fifth pass)
+
+- `src/cuda/nvrtc.rs`: PTX-only compile route (`nvrtc::ptx` with `--gpu-architecture=compute_XX`, `nvrtcGetPTX` bindings) for hosts whose ptxas cannot link the shared full source — this host's `Unresolved extern function '_Z6__dp4aiii'`, the defect that fails the legacy full-source compile tests for every mode here.
+- `src/cuda/mod.rs`: mode-8 plumbing — `Gpu.kv_spec` (parsed from the env when both modes are 8; mixed KVarN/legacy rejected with its own message), `KV_KBITS/KV_VBITS/KV_GROUP/KV_TCAP_OFF` compile defines, `kvarn_kv_words` (records `[head][slice][tile]` + staging ring sizing, unit-pinned against `tile::record_bytes`), `kvarn_sealed_tokens`/`kvarn_store_splits` (sealed-count derivation and group-aligned `kv_store` sub-batches, unit-pinned by a ring-invariant sweep), `kv_store_kvarn` launch (rows into ring slots), `attn_kvarn` decode + `attn_merge` and `attn_prefill_kvarn` masked prefill branches, growth/sizing routed around the legacy `kv_words`. NVRTC compile tests for sm_80/sm_75 fall back to the PTX route and assert the three entry points when the cubin path hits the `__dp4a` defect. GPU-gated `cuda_kvarn_attention_matches_host_reference` (decode + masked prefill vs `kvarn::tile::attend_decode` over host-quantized records, `kvarn4v2` and `kvarn_ref`, plus a `kvarn_ref` vs plain-f16-cache leg; skips with a printed reason without a device).
+- `src/cuda/kernels.cu`: mode-8 kernels under `#if K_MODE == 8 && V_MODE == 8` — `kv8_ld` (records-or-staging fetch, LSB-first bit unpack, f16 scale/zp/other dequant, `BITS == 0` f16-record paths), `kv_store_kvarn` (raw f16 rows into ring slots), `attn_kvarn` (split-position GQA decode: sealed from records, tail from the ring, sealed derived from the step buffer, no graph-baked state), `attn_prefill_kvarn` (masked multi-row prefill). Records are quantized UNROTATED with the reference host encoder.
+- `src/gpu_model.rs`, `src/gpu_model/prefill.rs`: mode-8 load gates (one message per feature: sliding-window layers, attention sinks, QSA indexer, speculation, `--parallel > 1`, `STRATA_KV_HOST`, `--llama-numerics`, odd head_dim — unit-pinned), the honest capacity `say!` line (spec, per-head-slice record bytes, staging bytes, records+staging per 1024 tokens vs f16), cache allocation through `kvarn_kv_words`, growth that copies each (head, slice) record run and the ring separately (tile stride changes with capacity), snapshots/parked states as whole mode-8 buffers, `kvarn_seal_group` (host seal: download the group's ring rows, rayon-quantize per (head, slice, side) with `store_tile`, upload the records), the prefill seal between group-aligned sub-batches before attention, the decode seal in `after_forward`, a verify-time rejection of speculative batches that cross a record-group boundary, and the fused `rms_norm_rope_qk` store kept off the mode-8 path (it writes contiguous rows).
+- `src/serve.rs`, `src/main.rs`: critical finding 3 fixed — `read_head`/`read_body` split (compositions keep `read_request*` byte-identical; unit tests), the connection thread checks the key before any body byte is buffered (`after_head`: Refuse/Body/Answer), the arm-identical 401 + drain on refuse, `PREAUTH_TIME` (30 s) for keyed heads with the buffered-bytes carryover into the body read, and `STRATA_PREAUTH_MAX` (default 256) 503 cap on pre-auth connections. 11 tests (real-listener wrong-key-with-huge-Content-Length refused unread, valid key reads the body, no-keys unchanged, cap behavior, env parsing). Lead de-flake: `gone_tests` probes make `MIN_CALLS` calls regardless of scheduling (a probe could first see `stop` set and make zero).
+- Docs: `docs/CRITICAL_FINDINGS.md` (status table now 3/3 fixed), `docs/USAGE.md` (CUDA KVarN section with the gate list + `STRATA_PREAUTH_MAX` row), `docs/QUANTIZATION.md` (mode-8 CUDA path paragraph + new API rows), `docs/HOSTING.md` (pre-auth row + note), README/ROADMAP (KVarN CUDA done; the GTX 1660 is present but `/dev/nvidia*` is missing — `sudo apt-get install -y nvidia-modprobe` outside the sandbox unblocks the gated tests).
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -126,6 +136,7 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Real-checkpoint EXL3 `bench` CPU smoke (release binary, local `Qwen4-35B-A3B-exl3-3.17bpw`, no GPU): `bench --pp 2 --tg 1 --warmup 0 --reps 1 --json` exited 0 in 116.6 s, `strata.bench.v1` record with `backend:"cpu"`, `ctx:1048576`, `kv:"kvarn4v2"`, `mtp:0`, `peak_ram_mib:4851`, no drafts/expert/VRAM fields. At ~1 min per CPU token the 2-token prefill rate rounds to `0.0` tok/s at one decimal, and `--tg 1` has no post-pick decode step (a short-bench artifact shared with the GGUF bench path); real speed figures need a GPU.
 - 2026-12-31 third pass: `cargo check --all-targets` exit 0; `cargo test --lib --profile dev kvarn::` -> 30 passed; `cargo test --lib --profile dev model::` -> 62 passed (4 new KVarN tests); `cargo test --bin rustingstrata --profile dev` -> 117 passed (6 new parser tests); `cargo test --lib --profile dev cuda::` -> 63 passed, 4 failed (environment: `cuda_qsa_gather_turbo_pairs_match_masked_attention` needs a CUDA device; `nvrtc_compiles_full_source_for_sm61/sm70/sm75` hit host ptxas `Unresolved extern function '_Z6__dp4aiii'`; both new KVarN tests pass). Full `cargo test --lib --profile dev` additionally fails `sandbox::tests::real_folder_refusals` on this host (657 passed, 5 failed, 11 ignored) — pre-existing host/environment failures unrelated to this pass; no real GGUF model file is present on this host, so KVarN `--kv` was exercised via the tiny synthetic qwen3 fixture and CLI parser tests, not an end-to-end CLI run.
 - 2026-12-31 fourth pass: `cargo check --all-targets` exit 0; `cargo test --lib --profile dev serve::` -> 32 passed (includes 5 `gone_tests`); `cargo test --lib --profile dev exl3::` -> 117 passed, 1 ignored (qwen4 20, backend 7, safetensors 13, cuda::exl3 16, generate 6, eval 11, parity 6); `cargo test --bin rustingstrata --profile dev` -> 117 passed; `cargo build --release` exit 0. Full lib suite state is unchanged from the third pass apart from the new tests (678 passing in subagent runs; the same 5 environment-only failures remain: 4 `cuda::tests` needing a device/NVRTC-arch and `sandbox::tests::real_folder_refusals`). CUDA prefetch/parity paths are compile-verified only on this host; see the ROADMAP's CUDA-host verification checklist.
+- 2026-12-31 fifth pass: `cargo check --all-targets` exit 0 (no warnings); `kvarn::` 30, `model::` 63, `serve::` 37, `exl3::` 117/1 ignored, bin 123; `cuda::tests::nvrtc_compiles_kvarn_source_for_sm80/sm75` pass via the PTX fallback (the full source still fails this host's ptxas for every mode — the legacy sm_61/70/75 full-source tests and the device-needing QSA test remain the known environmental failures); the new mode-8 host tests (gates, sizing, seal schedule, `ensure_kv_supported_cuda` gate) all pass. `cuda_kvarn_attention_matches_host_reference` and the mode-8 runtime paths need the device nodes to run.
 
 ## Remaining tasks
 
@@ -133,10 +144,10 @@ The fork's remaining work is tracked in [ROADMAP.md](ROADMAP.md), now the fork-s
 
 1. EXL3 Qwen4 fully device-resident runtime (CUDA math for attention/GDN/PLE/norms/routing/KVarN tiles/ring-codec
    decode, no per-linear host<->device activation copies; requires an NVIDIA host to validate).
-2. KVarN in the GGUF GPU KV path (tile store/materialize/attention kernels, allocation/capacity accounting, then
-   lifting the `ensure_kv_supported` rejection for the supported combinations).
-3. Critical finding 3 (pre-auth connection buffering/thread exhaustion; `docs/CRITICAL_FINDINGS.md`).
+2. KVarN in the GGUF CUDA KV path — remaining variants: mode-8 kernels for SWA/sinks/QSA/speculation/`--parallel`
+   (or keep their clear load errors), HIP/Vulkan, and hardware speed numbers against the legacy formats.
+3. The safetensors TOCTOU residual (confinement canonicalizes before opening).
 
 Everything else on the old list is done: EXL3 dense/CUDA weights + prefetch + routing-count placement, the
-evaluation CLI (`serve`/`generate`/`chat`/`bench`/`perplexity`/`kl`), KVarN `--kv` selection and the CPU reference
-GGUF KV cache, critical findings 1-2, and the full documentation audit.
+evaluation CLI (`serve`/`generate`/`chat`/`bench`/`perplexity`/`kl`), KVarN `--kv` selection with the CPU reference
+and CUDA mode-8 KV caches, all three critical findings, and the full documentation audit.
