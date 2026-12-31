@@ -21,7 +21,7 @@ use crate::exl3::format::RaggedExperts;
 use crate::exl3::runtime::Exl3Linear;
 use crate::exl3::trellis::{INV_SQRT_128_EXACT, tensor_core_perm_inverse};
 use anyhow::{Context, Result, bail};
-use cudarc::driver::{CudaFunction, PushKernelArg};
+use cudarc::driver::{CudaEvent, CudaFunction, CudaStream, PushKernelArg};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Deref;
@@ -70,10 +70,19 @@ struct DeviceLinear {
     meta: crate::backend::Buf,
     bytes: usize,
     tracker: Arc<AtomicUsize>,
+    /// Event a prefetch upload is pending on. Taken on first use (main stream waits on it) or on eviction
+    /// (`Drop` synchronizes it before the buffers above are freed); `None` for normal (synchronous) uploads.
+    ready: Mutex<Option<CudaEvent>>,
 }
 
 impl Drop for DeviceLinear {
     fn drop(&mut self) {
+        // `Drop::drop` runs before any field drops, so the device buffers are still alive while a queued
+        // prefetch copy that writes them completes. `get_mut` keeps the common (`None`) path lock-free.
+        let pending = self.ready.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(event) = pending {
+            let _ = event.synchronize();
+        }
         self.tracker.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
@@ -225,6 +234,12 @@ fn reserve_bytes_from_mb_str(value: Option<&str>) -> usize {
 fn default_reserve_bytes() -> usize {
     let value = std::env::var("STRATA_EXL3_GPU_RESERVE_MB").ok();
     reserve_bytes_from_mb_str(value.as_deref())
+}
+
+/// `STRATA_EXL3_PREFETCH`: async routed-expert prefetch is enabled when the variable is set and not `"0"`
+/// (default off). Read once when the backend is built.
+fn prefetch_enabled_from_env(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() != "0")
 }
 
 /// Auto device-weight budget from free device memory: keep `reserve` free for activations and other buffers, but
@@ -433,6 +448,8 @@ pub struct Exl3CudaBackend<'a> {
     cache: Mutex<LruCache<WeightKey, DeviceWeight>>,
     device_bytes: Arc<AtomicUsize>,
     counters: CacheCounters,
+    /// `STRATA_EXL3_PREFETCH`: upload previous-token routed experts on the prefetch stream.
+    prefetch_enabled: bool,
 }
 
 impl<'a> Exl3CudaBackend<'a> {
@@ -468,12 +485,19 @@ impl<'a> Exl3CudaBackend<'a> {
             "EXL3 CUDA weight cache budget {:.2} GiB (pinned modules/dense weights are never evicted; routed experts LRU)",
             budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
         );
+        let prefetch_enabled = prefetch_enabled_from_env(std::env::var("STRATA_EXL3_PREFETCH").ok().as_deref());
+        if prefetch_enabled {
+            crate::detail!(
+                "EXL3 CUDA routed-expert prefetch enabled (STRATA_EXL3_PREFETCH): previous-token experts upload on the prefetch stream"
+            );
+        }
         Ok(Self {
             gpu,
             fns,
             cache: Mutex::new(LruCache::new(budget_bytes)),
             device_bytes: Arc::new(AtomicUsize::new(0)),
             counters: CacheCounters::default(),
+            prefetch_enabled,
         })
     }
 
@@ -510,7 +534,17 @@ impl<'a> Exl3CudaBackend<'a> {
         m.saturating_mul(k.saturating_add(n)).saturating_mul(4)
     }
 
-    fn upload(&self, linear: &Exl3Linear, plan: &KernelPlan, sizes: &LinearSizes) -> Result<Arc<DeviceLinear>> {
+    /// Upload one EXL3 module/expert. With `stream = None` the copies use the normal synchronous
+    /// `Backend::htod` on the main stream. With `Some(st)` they are queued on `st`; any error synchronizes
+    /// `st` before already-copied buffers drop, and the caller must record/store an ordering event and make the
+    /// main stream wait on it before reading the buffers.
+    fn upload_on(
+        &self,
+        linear: &Exl3Linear,
+        plan: &KernelPlan,
+        sizes: &LinearSizes,
+        stream: Option<&CudaStream>,
+    ) -> Result<DeviceLinear> {
         let words = plan.needed_words();
         let trellis_bytes = sizes.trellis;
         let suh_bytes = sizes.suh;
@@ -520,35 +554,92 @@ impl<'a> Exl3CudaBackend<'a> {
         let total = sizes.total;
 
         let gpu: &Gpu = &self.gpu;
-        let alloc_upload = |bytes: usize, fill: &mut dyn FnMut(&mut [u8])| -> Result<crate::backend::Buf> {
-            let buf = Backend::alloc(gpu, bytes.max(1))?;
-            let mut v = vec![0u8; bytes];
-            fill(&mut v);
-            if !v.is_empty() { Backend::htod(gpu, &v, &buf, 0)?; }
-            Ok(buf)
-        };
+        // Host payloads (little-endian) for every device buffer.
         let mut trellis_le = Vec::with_capacity(trellis_bytes);
         for &w in &linear.trellis()[..words] {
             trellis_le.extend_from_slice(&(w as u16).to_le_bytes());
         }
-        let trellis = alloc_upload(trellis_bytes, &mut |v| v.copy_from_slice(&trellis_le))?;
         let mut suh_le = Vec::with_capacity(suh_bytes);
         for &v in &linear.suh { suh_le.extend_from_slice(&v.to_le_bytes()); }
-        let suh = alloc_upload(suh_bytes, &mut |v| v.copy_from_slice(&suh_le))?;
         let mut svh_le = Vec::with_capacity(svh_bytes);
         for &v in &linear.svh { svh_le.extend_from_slice(&v.to_le_bytes()); }
-        let svh = alloc_upload(svh_bytes, &mut |v| v.copy_from_slice(&svh_le))?;
-        let bias = match &linear.bias {
+        let bias_le = match &linear.bias {
             Some(b) => {
                 let mut le = Vec::with_capacity(bias_bytes);
                 for &v in b { le.extend_from_slice(&v.to_le_bytes()); }
-                Some(alloc_upload(bias_bytes, &mut |v| v.copy_from_slice(&le))?)
+                Some(le)
             }
             None => None,
         };
-        let meta = alloc_upload(meta_bytes.len(), &mut |v| v.copy_from_slice(&meta_bytes))?;
+
+        // Allocate every device buffer first: `Backend::alloc` queues its allocation and zeroing on the main
+        // stream. Allocation failure drops only buffers with no pending copies, so the main-stream ordering
+        // of `CudaSlice` drops is sufficient.
+        let trellis = Backend::alloc(gpu, trellis_bytes.max(1))?;
+        let suh = Backend::alloc(gpu, suh_bytes.max(1))?;
+        let svh = Backend::alloc(gpu, svh_bytes.max(1))?;
+        let bias = match &bias_le {
+            Some(_) => Some(Backend::alloc(gpu, bias_bytes.max(1))?),
+            None => None,
+        };
+        let meta = Backend::alloc(gpu, meta_bytes.len().max(1))?;
+
+        // The prefetch stream writes buffers allocated (and zeroed) on the main stream, so order it after every
+        // allocation above with one main-stream event before the first copy.
+        if let Some(st) = stream {
+            st.join(&gpu.stream).context("ordering EXL3 prefetch stream after buffer allocation")?;
+        }
+        let copy = |data: &[u8], buf: &crate::backend::Buf| -> Result<()> {
+            if data.is_empty() { return Ok(()); }
+            match stream {
+                Some(st) => gpu.htod_to(data, buf, 0, st),
+                None => Backend::htod(gpu, data, buf, 0),
+            }
+        };
+        let copied = (|| -> Result<()> {
+            copy(&trellis_le, &trellis)?;
+            copy(&suh_le, &suh)?;
+            copy(&svh_le, &svh)?;
+            if let (Some(b), Some(le)) = (&bias, &bias_le) { copy(le, b)?; }
+            copy(&meta_bytes, &meta)?;
+            Ok(())
+        })();
+        if let Err(e) = copied {
+            // Copies already queued on `stream` write buffers that are about to drop; wait for them first.
+            // (The main-stream `htod` path keeps its existing ordering.)
+            if let Some(st) = stream {
+                let _ = st.synchronize();
+            }
+            return Err(e);
+        }
         self.device_bytes.fetch_add(total, Ordering::Relaxed);
-        Ok(Arc::new(DeviceLinear { trellis, suh, svh, bias, meta, bytes: total, tracker: self.device_bytes.clone() }))
+        Ok(DeviceLinear {
+            trellis,
+            suh,
+            svh,
+            bias,
+            meta,
+            bytes: total,
+            tracker: self.device_bytes.clone(),
+            ready: Mutex::new(None),
+        })
+    }
+
+    /// Normal (demand) upload on the main stream, ready immediately.
+    fn upload(&self, linear: &Exl3Linear, plan: &KernelPlan, sizes: &LinearSizes) -> Result<DeviceLinear> {
+        self.upload_on(linear, plan, sizes, None)
+    }
+
+    /// If `dev` was prefetched and has not been used yet, enqueue a wait for its prefetch event on the main
+    /// stream and clear the pending event. If enqueueing the wait fails the event is kept, so a later use or
+    /// the eviction `Drop` still sees it.
+    fn wait_ready(&self, dev: &DeviceLinear) -> Result<()> {
+        let mut ready = dev.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(event) = ready.as_ref() {
+            self.gpu.stream.wait(event).context("waiting for EXL3 prefetch event")?;
+            *ready = None;
+        }
+        Ok(())
     }
 
     fn linear_key(&self, linear: &Exl3Linear, ragged: Option<&RaggedExperts>, plan: &KernelPlan) -> CacheKey {
@@ -578,7 +669,12 @@ impl<'a> Exl3CudaBackend<'a> {
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
         if let Some(entry) = cache.get(&key) {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
-            if let DeviceWeight::Linear(d) = entry { return Ok(d.clone()); }
+            if let DeviceWeight::Linear(d) = entry {
+                let d = d.clone();
+                // A prefetched entry may still be copying on the prefetch stream; order the main stream after it.
+                self.wait_ready(&d)?;
+                return Ok(d);
+            }
             unreachable!("linear key maps to a dense cache entry");
         }
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +683,7 @@ impl<'a> Exl3CudaBackend<'a> {
         let evicted = cache.evict_for(sizes.total);
         self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         drop(evicted);
-        let dev = self.upload(linear, plan, &sizes)?;
+        let dev = Arc::new(self.upload(linear, plan, &sizes)?);
         self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
         cache.insert(key, DeviceWeight::Linear(dev.clone()), sizes.total, false);
         Ok(dev)
@@ -672,6 +768,14 @@ impl<'a> Exl3CudaBackend<'a> {
         // Already cached: pin it if the pinned budget still fits, otherwise leave it in the evictable LRU and
         // report that admission was refused.
         if let Some(pinned) = cache.pin_if_fits(&key) {
+            if pinned {
+                let dev = match cache.entries.get(&key).map(|e| &e.value) {
+                    Some(DeviceWeight::Linear(d)) => d.clone(),
+                    _ => unreachable!("linear key maps to a dense cache entry"),
+                };
+                // Pins can hit a prefetched (not yet used) entry; make the main stream wait for its copies too.
+                self.wait_ready(&dev)?;
+            }
             return Ok(pinned);
         }
         // Absent: refuse without evicting or uploading when the pinned set plus this module would eat the
@@ -682,10 +786,54 @@ impl<'a> Exl3CudaBackend<'a> {
         let evicted = cache.evict_for(sizes.total);
         self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         drop(evicted);
-        let dev = self.upload(linear, &plan, &sizes)?;
+        let dev = Arc::new(self.upload(linear, &plan, &sizes)?);
         self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
         cache.insert(key, DeviceWeight::Linear(dev), sizes.total, true);
         Ok(true)
+    }
+
+    /// Prefetch one EXL3 module (a routed expert's gate/up/down) without blocking the caller:
+    /// - no-op unless `STRATA_EXL3_PREFETCH` enabled this backend;
+    /// - an already-cached module only has its recency refreshed (a pending event stays on the entry);
+    /// - a module larger than the whole cache budget is skipped (it would evict everything for a speculative
+    ///   upload; a demand upload still accepts it);
+    /// - otherwise unpinned LRU entries are evicted exactly as a normal upload would, then the buffers are
+    ///   allocated and their copies queued on the prefetch stream. The entry is inserted immediately, unpinned,
+    ///   with the event recorded after the copies stored in `DeviceLinear::ready`;
+    /// - a CUDA error returns `Err` (the caller logs and continues) without inserting a cache entry.
+    fn prefetch_linear_impl(&self, linear: &Exl3Linear) -> Result<()> {
+        if !self.prefetch_enabled {
+            return Ok(());
+        }
+        let plan = plan_kernel(linear, None, 0)?;
+        let _ = expert_trellis(linear, &plan)?;
+        let sizes = linear_sizes(linear, &plan)?;
+        let key = WeightKey::Linear(self.linear_key(linear, None, &plan));
+        let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
+        if sizes.total > cache.budget_bytes() {
+            return Ok(());
+        }
+        if cache.get(&key).is_some() {
+            // Present (possibly still pending from an earlier prefetch): `get` refreshed recency; leave it alone.
+            return Ok(());
+        }
+        // Budget rules are the normal ones: only unpinned LRU entries are evicted, pinned entries never.
+        let evicted = cache.evict_for(sizes.total);
+        self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop(evicted);
+        let mut dev = self.upload_on(linear, &plan, &sizes, Some(&self.gpu.pf))?;
+        let event = match self.gpu.pf.record_event(None) {
+            Ok(e) => e,
+            Err(e) => {
+                // The copies are queued on the prefetch stream; wait for them before `dev`'s buffers drop.
+                let _ = self.gpu.pf.synchronize();
+                return Err(e.into());
+            }
+        };
+        *dev.ready.get_mut().unwrap_or_else(|e| e.into_inner()) = Some(event);
+        self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
+        cache.insert(key, DeviceWeight::Linear(Arc::new(dev)), sizes.total, false);
+        Ok(())
     }
 
     fn launch_gemv(&self, dev: &DeviceLinear, plan: &KernelPlan, x_rot: &crate::backend::Buf, y_rot: &crate::backend::Buf) -> Result<()> {
@@ -985,6 +1133,10 @@ impl Exl3Backend for Exl3CudaBackend<'_> {
         self.pin_linear_impl(linear)
     }
 
+    fn prefetch_linear(&self, linear: &Exl3Linear) -> Result<()> {
+        self.prefetch_linear_impl(linear)
+    }
+
     fn pin_dense(&self, key: &str, k: usize, n: usize, w: &DenseWeight) -> Result<()> {
         Self::validate_dense(key, k, n, w, &[], 0)?;
         let key = WeightKey::Dense(Self::dense_key(key, k, n, w));
@@ -1277,5 +1429,32 @@ mod tests {
         assert_eq!(reserve_bytes_from_mb_str(None), DEFAULT_RESERVE_BYTES);
         assert_eq!(reserve_bytes_from_mb_str(Some("0")), DEFAULT_RESERVE_BYTES);
         assert_eq!(reserve_bytes_from_mb_str(Some("256")), 256 << 20);
+    }
+
+    #[test]
+    fn prefetch_env_switch_defaults_off_and_enables_on_any_nonzero_value() {
+        assert!(!prefetch_enabled_from_env(None));
+        assert!(!prefetch_enabled_from_env(Some("0")));
+        assert!(!prefetch_enabled_from_env(Some(" 0 ")));
+        assert!(prefetch_enabled_from_env(Some("1")));
+        assert!(prefetch_enabled_from_env(Some("true")));
+    }
+
+    #[test]
+    fn device_linear_drop_returns_tracked_bytes_without_a_pending_event() {
+        let tracker = Arc::new(AtomicUsize::new(100));
+        let dummy = || crate::backend::Buf::new(0, 1, ());
+        let dev = DeviceLinear {
+            trellis: dummy(),
+            suh: dummy(),
+            svh: dummy(),
+            bias: None,
+            meta: dummy(),
+            bytes: 100,
+            tracker: tracker.clone(),
+            ready: Mutex::new(None),
+        };
+        drop(dev);
+        assert_eq!(tracker.load(Ordering::Relaxed), 0);
     }
 }

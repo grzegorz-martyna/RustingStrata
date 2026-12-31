@@ -421,6 +421,17 @@ impl LinearW {
             }
         }
     }
+
+    /// Best-effort hint that this module will be used soon. EXL3 modules ask the backend to prefetch them; dense
+    /// weights are not prefetched. Errors are returned for the caller to log and must not fail a token.
+    fn prefetch(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        match self {
+            LinearW::Exl3(l) => backend
+                .prefetch_linear(l)
+                .with_context(|| format!("prefetching EXL3 module {}", l.key)),
+            LinearW::Dense { .. } => Ok(()),
+        }
+    }
 }
 
 fn load_dense_f32(store: &TensorStore, name: &str) -> Result<Vec<f32>> {
@@ -1409,6 +1420,21 @@ impl Expert {
         let down = self.down.pin(backend)?;
         Ok(gate && up && down)
     }
+
+    /// Prefetch gate/up/down, attempting all three even when one fails; the first error is returned for the
+    /// caller to log (prefetching is best-effort and must not fail a token).
+    fn prefetch(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        let mut failed = None;
+        for linear in [&self.gate, &self.up, &self.down] {
+            if let Err(e) = linear.prefetch(backend) {
+                failed.get_or_insert(e);
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 /// MoE SwiGLU forward (`down(silu(gate(x)) * up(x))`). All-EXL3 experts take the backend's fused path;
@@ -1456,6 +1482,9 @@ pub struct MoeLayer {
     /// (`Exl3Qwen4::reset`) intentionally keep this history so persistent placement can use it; only routed
     /// experts are counted, never the shared expert.
     pub routed_counts: Vec<u64>,
+    /// Routed-expert indices selected by the most recent forward, in top-k order. Used to prefetch the next
+    /// token's likely experts at the start of each layer; a failed forward leaves the last completed routing.
+    pub last_routed: Vec<usize>,
 }
 
 impl MoeLayer {
@@ -1491,6 +1520,7 @@ impl MoeLayer {
             experts,
             shared,
             routed_counts: vec![0; cfg.num_experts],
+            last_routed: Vec::new(),
         })
     }
 
@@ -1502,6 +1532,7 @@ impl MoeLayer {
         let logits = self.gate.forward(backend, x, 1)?;
         anyhow::ensure!(logits.len() == self.n_experts, "MoE router output {} != {}", logits.len(), self.n_experts);
         let (idx, weights) = route_topk(&logits, self.topk, self.norm_topk, self.routed_scaling);
+        self.last_routed = idx.clone();
         for &e in &idx {
             self.routed_counts[e] = self.routed_counts[e].saturating_add(1);
         }
@@ -1547,6 +1578,22 @@ impl MoeLayer {
         self.shared_gate.pin(backend)?;
         self.shared.pin_hot(backend)?;
         Ok(())
+    }
+
+    /// Prefetch the routed experts of the previous token (in `last_routed` order), attempting every expert and
+    /// returning the first error for the caller to log.
+    fn prefetch(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        let mut failed = None;
+        for &e in &self.last_routed {
+            let Some(expert) = self.experts.get(e) else { continue };
+            if let Err(err) = expert.prefetch(backend) {
+                failed.get_or_insert(err);
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1619,6 +1666,15 @@ impl TokenEmbed {
 pub enum Block {
     Linear { attn_hc: GatedResidual, mlp_hc: GatedResidual, gdn: GdnLayer, moe: MoeLayer },
     Full { attn_hc: GatedResidual, mlp_hc: GatedResidual, attn: FullAttnLayer, moe: MoeLayer },
+}
+
+impl Block {
+    /// Prefetch this block's routed MoE experts (the only per-token cold EXL3 modules); attention/GDN are hot.
+    fn prefetch(&self, backend: &dyn Exl3Backend) -> Result<()> {
+        match self {
+            Block::Linear { moe, .. } | Block::Full { moe, .. } => moe.prefetch(backend),
+        }
+    }
 }
 
 pub struct Exl3Qwen4 {
@@ -1933,6 +1989,11 @@ impl Exl3Qwen4 {
         let ple = &mut self.ple;
         let layers = &mut self.layers;
         for i in 0..layers.len() {
+            // Start the next token's routed-expert upload before this layer's PLE/attention/GDN compute so the
+            // DMA overlaps with it. Best-effort: a prefetch failure is logged and never fails the token.
+            if let Err(e) = layers[i].prefetch(backend) {
+                crate::detail!("EXL3 Qwen4 layer {i}: routed-expert prefetch failed: {e:#}");
+            }
             if let Some(p) = ple[i].as_mut() {
                 p.step(backend, &mut streams, token)?;
             }
@@ -2569,6 +2630,7 @@ mod tests {
                 .collect(),
             shared: expert("moe.shared_expert", 0.4),
             routed_counts: vec![0; n_experts],
+            last_routed: Vec::new(),
         };
         let x: Vec<f32> = (0..d).map(|i| i as f32 * 0.5 - 0.25).collect();
         let backend = CpuExl3Backend;
@@ -2615,6 +2677,7 @@ mod tests {
             experts: (0..n_experts).map(|e| expert(&format!("routing.experts.{e}"))).collect(),
             shared: expert("routing.shared_expert"),
             routed_counts: vec![0; n_experts],
+            last_routed: Vec::new(),
         }
     }
 
@@ -2639,6 +2702,7 @@ mod tests {
         moe.forward(&backend, &one_hot(1)).unwrap();
         moe.forward(&backend, &one_hot(3)).unwrap();
         assert_eq!(moe.routed_counts, vec![1, 2, 0, 1]);
+        assert_eq!(moe.last_routed, vec![3], "last_routed holds the selected expert of the last forward");
         // Count desc; the count-1 tie goes to the lower expert index; zero-count experts are omitted and the
         // shared expert is never counted.
         assert_eq!(moe.ranked_experts(), vec![1, 0, 3]);
@@ -2654,6 +2718,11 @@ mod tests {
         moe2.forward(&backend, &one_hot(0)).unwrap();
         assert_eq!(moe2.routed_counts, vec![1, 1, 0, 0]);
         assert_eq!(moe2.ranked_experts(), vec![0, 1]);
+        assert_eq!(moe2.last_routed, vec![0, 1], "last_routed keeps the top-k order and length");
+        assert_eq!(moe2.last_routed.len(), moe2.topk);
+        // Re-routing replaces the selection rather than accumulating it.
+        moe2.forward(&backend, &one_hot(3)).unwrap();
+        assert_eq!(moe2.last_routed, vec![3, 0]);
     }
 
     #[test]
@@ -2777,6 +2846,7 @@ mod tests {
                 down: dense("moe.shared_expert.down_proj"),
             },
             routed_counts: vec![0; 2],
+            last_routed: Vec::new(),
         };
         let recorder = PinRecorder::default();
         moe.pin_hot(&recorder).unwrap();
@@ -2959,11 +3029,174 @@ mod tests {
     }
 
     fn open_exl3_expert_model_with(fake: &FakePlacementBackend) -> (Exl3Qwen4, PathBuf) {
+        open_exl3_expert_model_with_backend(Box::new(fake.clone()))
+    }
+
+    fn open_exl3_expert_model_with_backend(backend: Box<dyn Exl3Backend>) -> (Exl3Qwen4, PathBuf) {
         let spec = KvarnSpec { id: 0, name: "kvarn_ref", k_bits: 0, v_bits: 0, group: 64 };
         let dir = build_tiny_model_with(spec, 128, true);
         let mut m = Exl3Qwen4::open(&dir, Exl3BackendKind::Cpu, None).unwrap();
-        m.backend = Box::new(fake.clone());
+        m.backend = backend;
         (m, dir)
+    }
+
+    #[derive(Default)]
+    struct FakePrefetchState {
+        gate_logits: Mutex<VecDeque<Vec<f32>>>,
+        prefetched: Mutex<Vec<String>>,
+        events: Mutex<Vec<String>>,
+        fail_prefetch: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakePrefetchBackend {
+        state: Arc<FakePrefetchState>,
+    }
+
+    impl FakePrefetchBackend {
+        fn new(gate_logits: Vec<Vec<f32>>, fail_prefetch: bool) -> Self {
+            Self {
+                state: Arc::new(FakePrefetchState {
+                    gate_logits: Mutex::new(gate_logits.into()),
+                    prefetched: Mutex::new(Vec::new()),
+                    events: Mutex::new(Vec::new()),
+                    fail_prefetch,
+                }),
+            }
+        }
+
+        fn prefetch_calls(&self) -> Vec<String> {
+            self.state.prefetched.lock().unwrap().clone()
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.state.events.lock().unwrap().clone()
+        }
+    }
+
+    impl Exl3Backend for FakePrefetchBackend {
+        fn name(&self) -> &'static str {
+            "fake-prefetch"
+        }
+
+        fn forward(
+            &self,
+            linear: &Exl3Linear,
+            _ragged: Option<&RaggedExperts>,
+            _expert_idx: usize,
+            _x: &[f32],
+            m: usize,
+        ) -> Result<Vec<f32>> {
+            self.state.events.lock().unwrap().push(format!("forward:{}", linear.key));
+            Ok(vec![0.0; m * linear.n])
+        }
+
+        fn forward_dense(
+            &self,
+            key: &str,
+            k: usize,
+            n: usize,
+            w: &DenseWeight,
+            x: &[f32],
+            m: usize,
+        ) -> Result<Vec<f32>> {
+            self.state.events.lock().unwrap().push(format!("dense:{key}"));
+            if key.ends_with(".mlp.gate") {
+                if let Some(logits) = self.state.gate_logits.lock().unwrap().pop_front() {
+                    anyhow::ensure!(logits.len() == n, "fake router logits {} != {n} experts", logits.len());
+                    return Ok(logits);
+                }
+            }
+            w.forward_cpu(key, k, n, x, m)
+        }
+
+        fn forward_swiglu(
+            &self,
+            gate: &Exl3Linear,
+            up: &Exl3Linear,
+            down: &Exl3Linear,
+            _x: &[f32],
+        ) -> Result<Vec<f32>> {
+            anyhow::ensure!(up.n == gate.n && down.k == gate.n, "fake SwiGLU shape mismatch");
+            self.state.events.lock().unwrap().push(format!("swiglu:{}", gate.key));
+            Ok(vec![0.0; down.n])
+        }
+
+        fn prefetch_linear(&self, linear: &Exl3Linear) -> Result<()> {
+            self.state.prefetched.lock().unwrap().push(linear.key.clone());
+            self.state.events.lock().unwrap().push(format!("prefetch:{}", linear.key));
+            if self.state.fail_prefetch {
+                anyhow::bail!("fake prefetch failure for {}", linear.key);
+            }
+            Ok(())
+        }
+
+        fn stats(&self) -> Option<BackendStats> {
+            Some(BackendStats::default())
+        }
+    }
+
+    fn layer0_last_routed(m: &Exl3Qwen4) -> Vec<usize> {
+        match &m.layers[0] {
+            Block::Linear { moe, .. } | Block::Full { moe, .. } => moe.last_routed.clone(),
+        }
+    }
+
+    #[test]
+    fn prefetch_uses_previous_token_routing_before_the_layer_compute() {
+        // Token 1 routes to expert 1, token 2 to expert 0, token 3 to expert 1.
+        let logits = vec![vec![0.0, 10.0], vec![10.0, 0.0], vec![0.0, 10.0]];
+        let fake = FakePrefetchBackend::new(logits, false);
+        let (mut m, dir) = open_exl3_expert_model_with_backend(Box::new(fake.clone()));
+
+        m.step_plain(1).unwrap();
+        assert_eq!(layer0_last_routed(&m), vec![1], "routing is recorded in top-k order");
+        assert!(fake.prefetch_calls().is_empty(), "the first token has no previous routing to prefetch");
+        assert!(!fake.events().iter().any(|e| e.starts_with("prefetch:")), "{:?}", fake.events());
+
+        let before = fake.events().len();
+        m.step_plain(2).unwrap();
+        let first_routed = layer0_expert_keys(1);
+        assert_eq!(layer0_last_routed(&m), vec![0], "the second token's routing replaces the previous one");
+        assert_eq!(fake.prefetch_calls(), first_routed, "token 2 prefetches token 1's routed expert gate/up/down");
+        let events = fake.events();
+        let step2 = &events[before..];
+        let want_prefix: Vec<String> = first_routed.iter().map(|k| format!("prefetch:{k}")).collect();
+        assert_eq!(
+            &step2[..want_prefix.len()],
+            &want_prefix[..],
+            "prefetch runs at the start of the layer, before its forwards: {step2:?}"
+        );
+        assert!(
+            step2.iter().any(|e| e == &format!("swiglu:{}", layer0_expert_keys(0)[0])),
+            "token 2 computes the expert it routes to: {step2:?}"
+        );
+
+        // The third token prefetches token 2's expert 0, proving `last_routed` keeps updating.
+        m.step_plain(3).unwrap();
+        let mut want_all = first_routed.clone();
+        want_all.extend(layer0_expert_keys(0));
+        assert_eq!(fake.prefetch_calls(), want_all);
+        assert_eq!(layer0_last_routed(&m), vec![1]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_failure_does_not_fail_the_token_step() {
+        let logits = vec![vec![0.0, 10.0], vec![10.0, 0.0]];
+        let fake = FakePrefetchBackend::new(logits, true);
+        let (mut m, dir) = open_exl3_expert_model_with_backend(Box::new(fake.clone()));
+
+        let first = m.step_plain(1).unwrap();
+        assert_eq!(first.len(), 16);
+        // Token 2 triggers the failing prefetch of token 1's routed expert; the token must still complete.
+        let second = m.step_plain(2).unwrap();
+        assert_eq!(second.len(), 16);
+        assert!(second.iter().all(|v| v.is_finite()));
+        assert_eq!(layer0_last_routed(&m), vec![0]);
+        assert_eq!(fake.prefetch_calls(), layer0_expert_keys(1), "the prefetch was attempted");
+        assert_eq!(m.tokens(), [1, 2]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

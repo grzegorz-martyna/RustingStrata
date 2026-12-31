@@ -230,11 +230,47 @@ pub fn host_ok(host: &str, bound: &str, allowed: &[String]) -> bool {
 }
 
 /// Whether the client closed the connection (it sends nothing more after its request).
+///
+/// The probe never changes the socket's blocking mode: the watcher and the handler call `gone` concurrently
+/// through `try_clone`s of one open file description, so flipping `O_NONBLOCK` around a `peek` raced them
+/// (the watcher could leave the socket blocking just before the handler's `peek`, wedging the model thread,
+/// or non-blocking during a handler write, truncating a reply with `WouldBlock`).
+///
+/// Unix asks for a non-blocking `recv(MSG_PEEK | MSG_DONTWAIT)`: 0 is an orderly peer close,
+/// `EAGAIN`/`EWOULDBLOCK` an open connection with nothing to read, `EINTR` is retried (open if it persists),
+/// and any other error (`ECONNRESET`, `ENOTCONN`, ...) counts as gone, matching the old `peek` result.
+/// Pending data is left unread (`MSG_PEEK`).
 pub fn gone(c: &std::net::TcpStream) -> bool {
-    if c.set_nonblocking(true).is_err() { return false; }
-    let r = c.peek(&mut [0]);
-    let _ = c.set_nonblocking(false);
-    match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut b = 0u8;
+        let mut interrupted = 0u32;
+        loop {
+            // SAFETY: `as_raw_fd` is a live socket descriptor valid for the borrow of `c`; `b` is a
+            // one-byte buffer and `recv` writes at most its length. `MSG_PEEK` leaves the data unread.
+            let n = unsafe { libc::recv(c.as_raw_fd(), std::ptr::from_mut(&mut b).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+            if n == 0 { return true; }
+            if n > 0 { return false; }
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK) { return false; }
+            if err == Some(libc::EINTR) {
+                if interrupted < 8 { interrupted += 1; continue; }
+                return false;
+            }
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows has no `MSG_DONTWAIT` in the std API and this crate has no WinSock dependency, so keep
+        // the previous nonblocking-toggle probe (CI is Unix). A Windows port should make accepted sockets
+        // non-blocking once and probe with `WSARecv(MSG_PEEK)` instead.
+        if c.set_nonblocking(true).is_err() { return false; }
+        let r = c.peek(&mut [0]);
+        let _ = c.set_nonblocking(false);
+        match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
+    }
 }
 
 /// The longest time a stream sends nothing.
@@ -2351,5 +2387,140 @@ mod own_cancel_tests {
         let err = cancelled(&cancel2, crate::cancel::Boundary::Chunk);
         let done = Done { prompt: 1, cached: 0, completion: 0, prefill_s: 0.0, finish: "cancelled", drafts: None };
         assert!(own_stopped(&mut server2, err, false, done).is_err());
+    }
+}
+
+/// `gone` probes the peer without touching the socket's blocking mode: the watcher and the handler call it
+/// concurrently through `try_clone`s of one open file description (docs/CRITICAL_FINDINGS.md Finding 1).
+#[cfg(all(test, unix))]
+mod gone_tests {
+    use super::gone;
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (server, _) = l.accept().unwrap();
+        server.set_nodelay(true).unwrap();
+        client.set_nodelay(true).unwrap();
+        (server, client)
+    }
+
+    /// Whether `O_NONBLOCK` is set on the open file description `c` refers to.
+    fn nonblocking(c: &TcpStream) -> bool {
+        // SAFETY: `F_GETFL` only reads flags of the live descriptor owned by `c`.
+        let f = unsafe { libc::fcntl(c.as_raw_fd(), libc::F_GETFL) };
+        assert!(f >= 0, "fcntl(F_GETFL) failed: {}", std::io::Error::last_os_error());
+        f & libc::O_NONBLOCK != 0
+    }
+
+    fn wait_readable(c: &TcpStream) {
+        let mut p = libc::pollfd { fd: c.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: `p` is one valid pollfd for the live descriptor owned by `c`.
+        let n = unsafe { libc::poll(&mut p, 1, 2000) };
+        assert!(n > 0, "poll failed or timed out: {n}");
+    }
+
+    #[test]
+    fn open_connection_is_not_gone_and_stays_blocking() {
+        let (server, _client) = pair();
+        let t = Instant::now();
+        for _ in 0..10 {
+            assert!(!gone(&server));
+        }
+        assert!(t.elapsed() < Duration::from_millis(100), "gone must not block: {:?}", t.elapsed());
+        assert!(!nonblocking(&server), "gone left the shared socket non-blocking");
+        assert!(server.take_error().unwrap().is_none());
+        // A blocking read still waits for its timeout instead of failing at once with WouldBlock.
+        server.set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+        let t = Instant::now();
+        let e = (&server).read(&mut [0u8; 1]).unwrap_err();
+        assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e:?}");
+        assert!(t.elapsed() >= Duration::from_millis(30), "read returned at once: socket is non-blocking ({:?})", t.elapsed());
+    }
+
+    #[test]
+    fn does_not_clear_a_nonblocking_mode_it_did_not_set() {
+        let (server, _client) = pair();
+        server.set_nonblocking(true).unwrap();
+        assert!(!gone(&server));
+        assert!(!gone(&server));
+        assert!(nonblocking(&server), "gone reset the caller's non-blocking mode");
+    }
+
+    #[test]
+    fn becomes_true_after_the_peer_shuts_down() {
+        let (server, client) = pair();
+        assert!(!gone(&server));
+        client.shutdown(Shutdown::Both).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        while !gone(&server) {
+            assert!(Instant::now() < end, "gone never saw the peer close");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(gone(&server));
+    }
+
+    #[test]
+    fn leaves_pending_data_unread() {
+        let (mut server, mut client) = pair();
+        client.write_all(b"x").unwrap();
+        wait_readable(&server);
+        assert!(!gone(&server));
+        assert!(!gone(&server));
+        server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut b = [0u8; 1];
+        server.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"x");
+        assert!(!gone(&server));
+    }
+
+    #[test]
+    fn concurrent_calls_do_not_block_or_change_the_mode() {
+        let (server, client) = pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut probes = Vec::new();
+        for _ in 0..4 {
+            let s = server.try_clone().unwrap();
+            let stop = Arc::clone(&stop);
+            probes.push(std::thread::spawn(move || {
+                let mut calls = 0u32;
+                while !stop.load(Ordering::Relaxed) && calls < 10_000 {
+                    assert!(!gone(&s));
+                    calls += 1;
+                }
+                calls
+            }));
+        }
+        // Writes on the shared socket stay blocking: a probe flipping the mode mid-write would surface
+        // here as WouldBlock (or leave the mode changed for the handler).
+        let mut w = server.try_clone().unwrap();
+        let mut r = client.try_clone().unwrap();
+        r.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let msg = vec![b'z'; 16 << 10];
+        let total = msg.len() * 16;
+        let writer = std::thread::spawn(move || {
+            for _ in 0..16 {
+                w.write_all(&msg).unwrap();
+            }
+        });
+        let mut got = 0usize;
+        let mut buf = vec![0u8; 4 << 10];
+        while got < total {
+            let n = r.read(&mut buf).unwrap();
+            assert!(n > 0, "client reached EOF while the server still wrote");
+            got += n;
+        }
+        writer.join().unwrap();
+        stop.store(true, Ordering::Relaxed);
+        let calls: Vec<u32> = probes.into_iter().map(|t| t.join().unwrap()).collect();
+        assert!(calls.iter().all(|&c| c > 0), "{calls:?}");
+        assert!(!nonblocking(&server), "concurrent gone calls left O_NONBLOCK set");
+        assert!(!gone(&server));
     }
 }

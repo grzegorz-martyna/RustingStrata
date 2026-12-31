@@ -5,7 +5,7 @@ use memmap2::Mmap;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Safetensors element types we may meet in an EXL3 checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -252,6 +252,65 @@ pub struct TensorStore {
     sidecars: Sidecars,
 }
 
+/// Validate that a `weight_map` shard name is a plain relative path confined to the checkpoint directory:
+/// no absolute/root/prefix, no `..` or `.` components, no backslashes (so Windows-style separators cannot
+/// smuggle traversal on Unix either) and no NUL bytes.
+fn validate_shard_name(name: &str) -> Result<()> {
+    let reject = |reason: &str| -> anyhow::Error {
+        anyhow::anyhow!("weight_map shard {name:?} would escape the checkpoint directory: {reason}")
+    };
+    if name.is_empty() {
+        return Err(reject("empty shard name"));
+    }
+    if name.contains('\0') {
+        return Err(reject("contains a NUL byte"));
+    }
+    if name.contains('\\') {
+        return Err(reject("contains a backslash"));
+    }
+    let shard = Path::new(name);
+    if shard.is_absolute() {
+        return Err(reject("absolute path"));
+    }
+    for component in shard.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::ParentDir => return Err(reject("contains a `..` component")),
+            Component::CurDir => return Err(reject("contains a `.` component")),
+            Component::RootDir => return Err(reject("absolute path")),
+            Component::Prefix(_) => return Err(reject("has a path prefix")),
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize a checkpoint-internal candidate and require it to resolve under `root_canonical`, so a
+/// symlink inside the checkpoint cannot make the loader open a file outside it. Missing shards get a clear
+/// "missing" error naming the shard.
+fn confine_to_checkpoint(root_canonical: &Path, candidate: &Path, what: &str, name: &str) -> Result<()> {
+    let resolved = match std::fs::canonicalize(candidate) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            bail!("{what} {name:?} is missing: {}", candidate.display());
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("resolving {what} {name:?} at {}", candidate.display()));
+        }
+    };
+    if !resolved.starts_with(root_canonical) {
+        bail!(
+            "{what} {name:?} escapes the checkpoint directory: {} resolves to {} outside {}",
+            candidate.display(),
+            resolved.display(),
+            root_canonical.display()
+        );
+    }
+    if !resolved.is_file() {
+        bail!("{what} {name:?} is not a regular file: {}", candidate.display());
+    }
+    Ok(())
+}
+
 impl TensorStore {
     /// Open a checkpoint directory or a single `.safetensors` file. Multi-shard checkpoints are discovered from
     /// `model.safetensors.index.json`'s `weight_map`, or by scanning `*.safetensors` in sorted order.
@@ -260,12 +319,15 @@ impl TensorStore {
         if path.is_file() {
             return Self::from_files(vec![path.to_path_buf()]);
         }
+        let root_canonical = std::fs::canonicalize(path)
+            .with_context(|| format!("resolving checkpoint directory {}", path.display()))?;
         let index_path = path.join("model.safetensors.index.json");
         let index_file = path.join("quantization_config.json");
         if !index_path.exists() && index_file.exists() {
             // Standard EXL3 layout can keep shards beside quantization_config.json; scan all `.safetensors`.
         }
         if index_path.exists() {
+            confine_to_checkpoint(&root_canonical, &index_path, "checkpoint index", "model.safetensors.index.json")?;
             let v: Value = serde_json::from_slice(&std::fs::read(&index_path)
                 .with_context(|| format!("reading {}", index_path.display()))?)
                 .with_context(|| format!("parsing {}", index_path.display()))?;
@@ -274,13 +336,17 @@ impl TensorStore {
             let mut files: BTreeSet<PathBuf> = BTreeSet::new();
             for file in weight_map.values() {
                 let name = file.as_str().ok_or_else(|| anyhow::anyhow!("weight_map value is not a string"))?;
-                files.insert(path.join(name));
+                validate_shard_name(name)?;
+                let shard = path.join(name);
+                confine_to_checkpoint(&root_canonical, &shard, "weight_map shard", name)?;
+                files.insert(shard);
             }
             // EXL3-KFC sidecars live beside the shards and may be absent from the backbone index. Include the
             // standardized filenames when present so MTP/vision/PLE tensors are loadable (or ignorable).
             for sidecar in [SIDECAR_MTP, SIDECAR_VISION, SIDECAR_NGRAM] {
                 let p = path.join(sidecar);
                 if p.is_file() && !files.iter().any(|f| f.file_name().is_some_and(|n| n == sidecar)) {
+                    confine_to_checkpoint(&root_canonical, &p, "checkpoint sidecar", sidecar)?;
                     files.insert(p);
                 }
             }
@@ -299,6 +365,10 @@ impl TensorStore {
             .collect();
         files.sort();
         if files.is_empty() { bail!("{}: no .safetensors files found", path.display()); }
+        for file in &files {
+            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            confine_to_checkpoint(&root_canonical, file, "checkpoint shard", &name)?;
+        }
         Self::from_files(files)
     }
 
@@ -520,6 +590,206 @@ mod tests {
         assert_eq!(st.read_f32("h").unwrap(), vec![1.0, -1.0]);
         assert!(st.metadata().is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn temp_ckpt(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("strata-st-{tag}-{}-{}", std::process::id(), unique()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_index(dir: &Path, weight_map: serde_json::Value) {
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({ "weight_map": weight_map })).unwrap(),
+        ).unwrap();
+    }
+
+    fn open_err(dir: &Path) -> String {
+        match TensorStore::open(dir) {
+            Ok(_) => panic!("expected TensorStore::open({}) to be rejected", dir.display()),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    fn f32_bytes(v: f32) -> Vec<u8> { v.to_le_bytes().to_vec() }
+
+    #[test]
+    fn loads_valid_two_shard_index_with_nested_relative_shard() {
+        let dir = temp_ckpt("valid-two-shard");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        write_safetensors(&dir.join("a.safetensors"), &[("a", Dtype::F32, vec![1], f32_bytes(1.5))]);
+        let nested = sub.join("ok.safetensors");
+        write_safetensors(&nested, &[("b", Dtype::F32, vec![1], f32_bytes(-2.0))]);
+        write_index(&dir, serde_json::json!({ "a": "a.safetensors", "b": "sub/ok.safetensors" }));
+        let store = TensorStore::open(&dir).unwrap();
+        assert_eq!(store.read_f32("a").unwrap(), vec![1.5]);
+        assert_eq!(store.read_f32("b").unwrap(), vec![-2.0]);
+        assert_eq!(store.shard_path("b"), Some(nested.as_path()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_parent_dir_weight_map_shard() {
+        let base = temp_ckpt("parent-dir");
+        let dir = base.join("ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Real safetensors file outside the checkpoint referencing the indexed tensor name.
+        write_safetensors(&base.join("outside.safetensors"), &[("evil", Dtype::F32, vec![1], f32_bytes(42.0))]);
+        write_index(&dir, serde_json::json!({ "evil": "../outside.safetensors" }));
+        let err = open_err(&dir);
+        assert!(err.contains("weight_map"), "{err}");
+        assert!(err.contains("shard"), "{err}");
+        assert!(err.contains("../outside.safetensors"), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rejects_absolute_weight_map_shard() {
+        let base = temp_ckpt("absolute");
+        let dir = base.join("ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = base.join("outside.safetensors");
+        write_safetensors(&outside, &[("evil", Dtype::F32, vec![1], f32_bytes(42.0))]);
+        let abs = outside.to_str().unwrap().to_string();
+        assert!(Path::new(&abs).is_absolute());
+        write_index(&dir, serde_json::json!({ "evil": abs }));
+        let err = open_err(&dir);
+        assert!(err.contains("weight_map"), "{err}");
+        assert!(err.contains("shard"), "{err}");
+        assert!(err.contains(&abs), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn rejects_backslash_weight_map_shard() {
+        let dir = temp_ckpt("backslash");
+        for bad in ["..\\outside.safetensors", "C:\\outside.safetensors"] {
+            write_index(&dir, serde_json::json!({ "evil": bad }));
+            let err = open_err(&dir);
+            assert!(err.contains("weight_map"), "{bad:?}: {err}");
+            assert!(err.contains("shard"), "{bad:?}: {err}");
+            assert!(err.contains("outside.safetensors"), "{bad:?}: {err}");
+            assert!(err.contains("escape"), "{bad:?}: {err}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rejects_empty_dot_and_nul_weight_map_shard_names() {
+        let dir = temp_ckpt("bad-names");
+        for bad in ["", "./ok.safetensors", "sub/../ok.safetensors", "a\0b.safetensors"] {
+            write_index(&dir, serde_json::json!({ "evil": bad }));
+            let err = open_err(&dir);
+            assert!(err.contains("weight_map"), "{bad:?}: {err}");
+            assert!(err.contains("shard"), "{bad:?}: {err}");
+            assert!(err.contains("escape"), "{bad:?}: {err}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn missing_index_shard_reports_shard_path() {
+        let dir = temp_ckpt("missing");
+        write_index(&dir, serde_json::json!({ "x": "missing.safetensors" }));
+        let err = open_err(&dir);
+        assert!(err.contains("weight_map"), "{err}");
+        assert!(err.contains("shard"), "{err}");
+        assert!(err.contains("missing"), "{err}");
+        assert!(err.contains("missing.safetensors"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_weight_map_shard_pointing_outside() {
+        use std::os::unix::fs::symlink;
+        let base = temp_ckpt("symlink-out");
+        let dir = base.join("ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = base.join("outside.safetensors");
+        write_safetensors(&outside, &[("evil", Dtype::F32, vec![1], f32_bytes(42.0))]);
+        symlink(&outside, dir.join("shard.safetensors")).unwrap();
+        write_index(&dir, serde_json::json!({ "evil": "shard.safetensors" }));
+        let err = open_err(&dir);
+        assert!(err.contains("weight_map"), "{err}");
+        assert!(err.contains("shard"), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allows_symlink_weight_map_shard_resolving_inside_checkpoint() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_ckpt("symlink-in");
+        write_safetensors(&dir.join("real.safetensors"), &[("x", Dtype::F32, vec![1], f32_bytes(3.0))]);
+        let alias = dir.join("alias.safetensors");
+        symlink("real.safetensors", &alias).unwrap();
+        write_index(&dir, serde_json::json!({ "x": "alias.safetensors" }));
+        let store = TensorStore::open(&dir).unwrap();
+        assert_eq!(store.read_f32("x").unwrap(), vec![3.0]);
+        assert_eq!(store.shard_path("x"), Some(alias.as_path()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_sidecar_escaping_checkpoint() {
+        use std::os::unix::fs::symlink;
+        let base = temp_ckpt("sidecar-out");
+        let dir = base.join("ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = base.join("outside.safetensors");
+        write_safetensors(&outside, &[("evil", Dtype::F32, vec![1], f32_bytes(7.0))]);
+        write_safetensors(&dir.join("model.safetensors"), &[("a", Dtype::F32, vec![1], f32_bytes(1.0))]);
+        write_index(&dir, serde_json::json!({ "a": "model.safetensors" }));
+        symlink(&outside, dir.join(SIDECAR_MTP)).unwrap();
+        let err = open_err(&dir);
+        assert!(err.contains("sidecar"), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_scanned_shard_escaping_checkpoint() {
+        use std::os::unix::fs::symlink;
+        let base = temp_ckpt("scan-out");
+        let dir = base.join("ckpt");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside = outside_dir.join("outside.safetensors");
+        write_safetensors(&outside, &[("evil", Dtype::F32, vec![1], f32_bytes(7.0))]);
+        write_safetensors(&dir.join("model.safetensors"), &[("a", Dtype::F32, vec![1], f32_bytes(1.0))]);
+        symlink(&outside, dir.join("extra.safetensors")).unwrap();
+        let err = open_err(&dir);
+        assert!(err.contains("shard"), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_index_escaping_checkpoint() {
+        use std::os::unix::fs::symlink;
+        let base = temp_ckpt("index-out");
+        let dir = base.join("ckpt");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_safetensors(&dir.join("model.safetensors"), &[("a", Dtype::F32, vec![1], f32_bytes(1.0))]);
+        let outside_index = base.join("outside_index.json");
+        std::fs::write(&outside_index, serde_json::to_vec(&serde_json::json!({
+            "weight_map": { "a": "model.safetensors" }
+        })).unwrap()).unwrap();
+        symlink(&outside_index, dir.join("model.safetensors.index.json")).unwrap();
+        let err = open_err(&dir);
+        assert!(err.contains("index"), "{err}");
+        assert!(err.contains("escape"), "{err}");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     fn unique() -> u64 {

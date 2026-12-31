@@ -44,6 +44,10 @@ minijinja = { version = "3.1", default-features = false, features = ["builtins",
 minijinja-contrib = { version = "3.1", default-features = false, features = ["pycompat"] }
 indexmap = "2"
 
+[target.'cfg(unix)'.dependencies]
+# `serve::gone`: non-blocking peer-close probe (`recv(MSG_PEEK | MSG_DONTWAIT)`).
+libc = "0.2"
+
 [profile.release]
 opt-level = 3
 debug = 1

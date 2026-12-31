@@ -399,6 +399,11 @@ pub trait Exl3Backend {
     /// module is not uploaded). No-op on CPU, which always returns `true`.
     fn pin_linear(&self, _linear: &Exl3Linear) -> Result<bool> { Ok(true) }
 
+    /// Hint that `linear` will be used soon, so the device backend may start uploading it asynchronously
+    /// (e.g. the routed experts of the previous token). Best-effort: a backend without async upload, or with
+    /// prefetching disabled, does nothing and returns `Ok(())`. Callers must treat an error as non-fatal.
+    fn prefetch_linear(&self, _linear: &Exl3Linear) -> Result<()> { Ok(()) }
+
     /// Keep one dense linear weight resident on the device. No-op on CPU.
     fn pin_dense(&self, _key: &str, _k: usize, _n: usize, _w: &DenseWeight) -> Result<()> { Ok(()) }
 
@@ -704,6 +709,17 @@ mod tests {
         assert!(err.contains("short") && err.contains("expected"), "{err}");
         let err = DenseWeight::from_le_bytes("int", &Dtype::I16, vals.len(), &f16_bytes).unwrap_err().to_string();
         assert!(err.contains("int") && err.contains("expected F16/BF16/F32/F64"), "{err}");
+    }
+
+    #[test]
+    fn cpu_backend_prefetch_is_a_silent_noop() {
+        let backend = CpuExl3Backend;
+        let rate = KRate::new(4, false).unwrap();
+        let lin = linear("prefetch", rate, Codebook::Inst3, 8, 8, packed_tiles(rate, 64, 0xfeed));
+        backend.prefetch_linear(&lin).unwrap();
+        assert_eq!(backend.stats(), None);
+        // Prefetch never changes the CPU backend's decisions: pinning still admits every module.
+        assert!(backend.pin_linear(&lin).unwrap());
     }
 
     #[test]
