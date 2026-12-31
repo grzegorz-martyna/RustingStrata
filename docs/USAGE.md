@@ -12,9 +12,9 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `serve` | Chat page and API server for GGUF models and EXL3 Qwen4 checkpoint directories. See [Server API](#server-api). |
-| `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. Short flags: `-m/-p/-n/-r`; also available as the `rs-bench` binary alias. |
-| `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. |
-| `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`; `--ref-logits` is a `--ref` alias. |
+| `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. Short flags: `-m/-p/-n/-r`; also available as the `rs-bench` binary alias. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
+| `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
+| `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`; `--ref-logits` is a `--ref` alias. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `exl3 --model DIR` | Inspect EXL3 checkpoint: rates/codebooks, mixed-K/half-bit ragged accounting, honest RAM/VRAM residency, optional `--smoke` CPU/CUDA forward. See [QUANTIZATION.md](QUANTIZATION.md). |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
@@ -26,13 +26,17 @@ turns them off.
 
 ### EXL3 Qwen4 checkpoints
 
-EXL3 Qwen4 checkpoint directories (config plus `.safetensors`) work with `serve`, `generate` and `chat`:
+EXL3 Qwen4 checkpoint directories (config plus `.safetensors`) work with `serve`, `generate`, `chat`, `bench`,
+`perplexity` and `kl`:
 
 ```bash
 rustingstrata generate --model /models/Qwen4-EXL3 --prompt "The capital of France is" -n 32 --gpu --temp 0.7 --top-p 0.9 --seed 42
 printf 'Explain KVarN in two sentences.\n' | rustingstrata generate --model /models/Qwen4-EXL3 --prompt - -n 64
 rustingstrata chat --model /models/Qwen4-EXL3 --gpu --system "You are concise." -n 512 --think false
 rustingstrata serve --model /models/Qwen4-EXL3 --gpu --ctx 8192
+rustingstrata bench --model /models/Qwen4-EXL3 --pp 64,256 --tg 32 --reps 2 --json
+rustingstrata perplexity --model /models/Qwen4-EXL3 --file corpus.txt --ctx-len 128 --chunks 4 --ref-out ref.kref
+rustingstrata kl --model /models/Qwen4-EXL3 --ref ref.kref
 ```
 
 `--gpu` selects the CUDA EXL3 backend on the first `--device`; without it the CPU backend runs. `generate` uses a raw
@@ -41,8 +45,14 @@ streams decoded text and prints a prefill/decode timing line. `chat` uses the Qw
 `--think`, `--preserve-thinking`, `--reasoning-effort`, `--thinking-budget` and the sampling flags. `--ctx` caps the
 prompt plus reply; otherwise the checkpoint's trained context is used. The EXL3 runtime is text-only, so `--image` and
 `--video` are rejected with an error. GGUF-engine flags such as `--kv`, `--backend`, `--mmproj`, `--mtp`,
-`--draft-model`, `--lora` and `--ple`, and the `calibrate` command, do not apply to EXL3 directories. Ctrl-C/SIGTERM
-stops at a token boundary, resets the model and exits cleanly with status 0.
+`--draft-model`, `--lora` and `--ple`, and the `calibrate` command, do not apply to EXL3 directories. Non-default
+`--kv`/`--k`/`--v` are rejected on EXL3 `bench`/`perplexity`/`kl`; select the KVarN cache with `STRATA_EXL3_KVARN`
+(default `kvarn4v2`). Ctrl-C/SIGTERM stops at a token boundary, resets the model and exits cleanly with status 0.
+
+EXL3 `bench`/`perplexity`/`kl` use the CPU backend by default and CUDA with `--gpu` (first `--device` only). The
+bench record is the same `strata.bench.v1` schema: `ctx` is the checkpoint's max context, `kv` is the KVarN spec
+name, `mtp` is 0, and there are no drafts/expert/VRAM fields. `max(pp) + tg`, `--ctx-len` and the reference
+context must fit the checkpoint's max context.
 
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
@@ -71,7 +81,7 @@ rustingstrata kl --model "$M" --ref ref.kref --gpu --json
 
 | Bench flag | Default | Meaning |
 |---|---|---|
-| `-m, --model FILE` | required | Model path. |
+| `-m, --model FILE` | required | Model path (GGUF or EXL3 Qwen4 directory). |
 | `-p, --pp LIST` | `512,4096` | Comma-separated prompt depths (tokens). |
 | `-n, --tg N` | `128` | Decode tokens per run. |
 | `-r, --reps N` | `3` | Timed repeats per depth. |

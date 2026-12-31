@@ -29,32 +29,57 @@ handle on the first `--device` (`Exl3BackendKind::Cuda`), otherwise the CPU refe
   gate/up (one rotation scratch, `H_128` input + output), `exl3_swiglu`, then down, and downloads once. The CPU
   reference and dense/mixed experts keep the three sequential forwards + `silu(g)*u`.
 - `Exl3Qwen4::pin_hot` runs at open: all non-expert EXL3 modules and all dense linears are pinned (HC/GDN/full-attn
-  projections, PLE key/value, MoE router + shared gate + shared expert, `lm_head`). The 256 routed experts per MoE
-  layer are not pinned and stay LRU/offloaded.
-- Pinned entries are never evicted. Pinning is admitted only while the pinned set fits the device budget; modules
-  beyond that stay in the evictable LRU, so a small GPU degrades to the old LRU behaviour instead of exceeding the
-  budget. Default device budget = free VRAM minus `min(512 MiB, free/4)`; override with
+  projections, PLE key/value, MoE router + shared gate + shared expert, `lm_head`). Routed experts are not pinned
+  at open.
+- Persistent routed-expert placement: every `MoeLayer` counts routed selections per expert across all forwards
+  (not cleared on sequence reset). After each successful `prefill_cancel`, `Exl3Qwen4::place_hot_experts` ranks
+  all routed `(layer, expert)` pairs by observed count (ties: layer, then expert index) and pins gate/up/down in
+  that order until the device cache refuses a pin. It runs only when the backend reports a device weight cache
+  (`stats().is_some()`), is best-effort (errors are logged, never fail the request), and decode-only sessions
+  place on their next prefill.
+- Pinned entries are never evicted. Pinning is admitted only while `pinned + incoming + headroom <= budget`,
+  where `headroom = min(budget/8, 64 MiB)` is reserved for unpinned expert uploads; a refused absent module is not
+  uploaded. Modules beyond the cap stay in the evictable LRU, so a small GPU degrades to LRU behaviour instead of
+  overcommitting the budget. Default device budget = free VRAM minus `min(512 MiB, free/4)`; override with
   `STRATA_EXL3_GPU_CACHE_MB`, change the reserve with `STRATA_EXL3_GPU_RESERVE_MB`. `BackendStats` reports
   resident/pinned/budget bytes, cached modules/dense entries, hits, misses, upload bytes and evictions; with
   `STRATA_VERBOSE=1` open logs one summary line with the device budget, resident/pinned MiB, cached counts and host
   dense MiB (the budget itself is also logged when the CUDA backend is created).
 - Local `3.17bpw` checkpoint sizes: text non-expert EXL3 ~1.50 GB, dense 2D linears ~0.78 GB F16 (~1.55 GB if
   expanded to f32), routed experts ~12.70 GB. On a 6 GB card the pinned hot set (~2.3 GB) leaves the rest of the
-  auto budget for routed-expert LRU pages instead of the old 1 GiB fixed cache.
+  auto budget for routed experts (placed hot experts pinned, the rest LRU) instead of the old 1 GiB fixed cache.
 - `src/cuda/exl3_kernels.cu` compiles under NVRTC for `sm_75` and `sm_80` (checked by `cargo test --lib cuda::exl3`
   when libnvrtc is present).
+
+## Evaluation CLI
+
+`bench`, `perplexity` and `kl` accept an EXL3 Qwen4 checkpoint directory like a GGUF model (CPU by default, CUDA
+with `--gpu`, first `--device` only):
+
+- `bench`: greedy prefill/decode with `--pp`, `--tg`, `--reps`, `--warmup`, `--prompt-file`, `--json`, `--json-out`;
+  same `strata.bench.v1` record and Markdown table as GGUF. `ctx` is the checkpoint's max context, `chunk` is the
+  engine chunk (informational; the EXL3 runtime is not chunked), `kv` is the active KVarN spec name
+  (`STRATA_EXL3_KVARN`, default `kvarn4v2`), `mtp` is 0, and there are no drafts/expert/VRAM fields.
+- `perplexity`: same chunk walk as GGUF (prefill the first half, score the second; `first = n/2`), same
+  `--ref-out` STRKREF v1 reference (`targets = chunk[first+1..n]`) and legacy `--kld-base` file.
+- `kl`: reads a STRKREF reference, requires matching vocabulary and context, resets and re-runs each chunk, and
+  prints the same JSON (`strata.kl.v1`) or Markdown table.
+- Validation: `max(pp) + tg`, `--ctx-len` and the reference context must not exceed the checkpoint's
+  `max_position_embeddings`; non-default `--kv`/`--k`/`--v` are rejected with a pointer to `STRATA_EXL3_KVARN`.
+  Cancellation uses the shared shutdown token, checks each prefill/scored token, and resets the model.
 
 ## Current limits
 
 - Attention, GDN, PLE, norms, MoE routing math, KVarN tile quantize/dequantize/attention and ring-codec
   token-embedding/ngram decode still run on CPU.
 - Each linear call still copies activations host<->device; only the expert SwiGLU triple is fused on the device.
-- Routed experts follow the LRU within the remaining budget; there is no cross-layer persistent placement table or
-  prefetch, and no per-layer expert pinning.
-- CUDA/CPU numeric parity was not run in this environment (no NVIDIA driver); tests cover CPU math, cache/policy
-  logic, synthetic Qwen4/generate fixtures and NVRTC compilation.
-- `bench`, `perplexity` and `kl` remain GGUF-only; EXL3 directories work with `serve`, `generate`, `chat` and the
-  `exl3` inspect CLI.
+- Routed experts are placed into the pinned set from observed routing counts after prefill; unpinned experts
+  follow the LRU and there is no prefetch/async upload.
+- CUDA/CPU numeric parity has not been run in this environment (no NVIDIA driver); `src/exl3/parity.rs` carries
+  the EXL3/dense/SwiGLU parity tests and skips cleanly without a device. Tests here cover CPU math, cache/policy
+  logic, synthetic Qwen4/generate/eval fixtures and NVRTC compilation.
+- `--kv`/`--k`/`--v` do not select the EXL3 KV cache spec (`STRATA_EXL3_KVARN` does); KVarN in the GGUF `--kv`
+  path remains roadmap task 2.
 
 ## Checkpoint layout (text-only)
 - Filter keys to `model.language_model.*` + `lm_head.*`; ignore `mtp.*` and `model.visual.*`.

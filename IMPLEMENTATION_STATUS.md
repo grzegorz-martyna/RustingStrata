@@ -72,6 +72,14 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - `src/exl3/generate.rs`, `src/main.rs`, `src/exl3/mod.rs`: `generate` and `chat` dispatch EXL3 Qwen4 directories (raw prompt vs Qwen4 template, `--gpu`/first `--device`, streaming, sampling flags, EOS/`n`/`--ctx`, thinking budget for chat, history prefix reuse, per-token cancellation with model reset + exit 0, text-only rejection of `--image`/`--video`). 6 generate tests on synthetic CPU checkpoints.
 - Docs: `docs/QUANTIZATION.md`, `docs/exl3-qwen4-impl.md`, `docs/USAGE.md`, `README.md`, `docs/README.md`, `docs/SERVER.md`, `docs/HOSTING.md` reconciled (KVarN API names, abort `finish` values, prefill stream behavior, Compose port binding, `/slots` for customer keys, EXL3 CLI/placement status). Out-of-scope critical findings are in `docs/CRITICAL_FINDINGS.md`.
 
+## EXL3 evaluation CLI, expert placement and parity harness (2026-12-31, second pass)
+
+- `src/exl3/eval.rs` + `src/main.rs`: `bench`, `perplexity` and `kl` dispatch EXL3 Qwen4 checkpoint directories (CPU default; CUDA with `--gpu` on the first `--device`). Bench keeps the `strata.bench.v1` record/Markdown table (greedy, `--pp/--tg/--reps/--warmup/--prompt-file/--json/--json-out`, peak RAM; `ctx` = checkpoint max context, `kv` = active KVarN spec name, `mtp` 0, no drafts/expert/VRAM fields); perplexity uses the GGUF chunk walk (`first = n/2`), `--ref-out` STRKREF v1 and `--kld-base`; `kl` reads STRKREF, checks vocab/context, and prints the same JSON/Markdown (`print_kl_summary` shared with GGUF). Non-default `--kv`/`--k`/`--v` are rejected with a pointer to `STRATA_EXL3_KVARN`; `max(pp)+tg`, `--ctx-len` and reference contexts are validated against the model max context; cancellation uses the shutdown token, checks each token and resets the model. 11 `exl3::eval` tests with a self-contained synthetic EXL3 checkpoint.
+- `src/exl3/backend.rs`, `src/exl3/qwen4.rs`: `pin_linear` returns whether the device admitted the pin (CPU `true`); `MoeLayer` records cumulative routed-expert counts (not cleared by sequence `reset`); `Exl3Qwen4::place_hot_experts` ranks routed `(layer, expert)` pairs by count (desc; layer/expert asc), pins gate/up/down (all three attempted), stops when a pin is refused, and runs best-effort after every successful prefill only when the backend has a device cache (`stats().is_some()`). 6 placement/counting tests.
+- `src/cuda/exl3.rs`: pin admission reserves streaming headroom `pin_reserve(budget) = min(budget/8, 64 MiB)` (`pinned + incoming + reserve <= budget`); an absent module refused by admission is not uploaded or evicted for; `LruCache::can_pin`; headroom/LRU tests added (14 `cuda::exl3` tests incl. NVRTC `sm_75`/`sm_80`).
+- `src/exl3/parity.rs`: CUDA/CPU numeric parity tests (EXL3 linears with bias; ragged mixed-rate experts; dense F32/F16/BF16; fused SwiGLU; tolerances 1e-3/2e-3) on a self-contained synthetic checkpoint. They skip cleanly without a CUDA device and run automatically on a GPU host; 2 CPU self-checks always run.
+- Docs: README, `docs/QUANTIZATION.md`, `docs/exl3-qwen4-impl.md`, `docs/USAGE.md`, `ROADMAP.md` updated for the evaluation CLI, placement policy/headroom and parity harness.
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -95,21 +103,26 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - Ring-codec + `rs-bench` pass: `cargo check --all-targets` passes; `cargo test --lib --profile dev embedding::` -> 5 passed, 1 ignored; ignored `real_checkpoint_embedding_and_ngram_lookup` passed against full local Qwen4 (rms values above); `cargo test --bin rustingstrata --profile dev bench_tests` -> 9 passed; `dockerignore_tests` -> 2 passed; `target/debug/rs-bench --help` and greedy `--temp 0.5` rejection verified.
 - 2026-12-31 pass: `cargo check --all-targets` exit 0 (no warnings); `cargo test --lib --profile dev exl3::` -> 76 passed, 1 ignored (includes `cuda::exl3` 12, backend 6, qwen4 12, generate 6); `cargo test --bin rustingstrata --profile dev` -> 111 passed; `cargo build --release` exit 0.
 - Real-checkpoint CPU smoke (release binary, local `Qwen4-35B-A3B-exl3-3.17bpw`, no GPU on this host): `generate --prompt "Hi" -n 1 --temp 0` exited 0 in 59.8 s with 5.99 GB peak RSS, printed `prompt 1 tok 0.03 tok/s` and generated one token (`,`). A longer run (`--prompt "The capital of France is" -n 2`) timed out at 240 s (6.3 GB peak RSS), consistent with ~30-50 s per CPU token. CUDA serving, parity and speed numbers must be re-measured on an NVIDIA GPU.
+- 2026-12-31 second pass: `cargo check --all-targets` exit 0 (no warnings); `cargo test --lib --profile dev exl3::` -> 101 passed, 1 ignored (includes `cuda::exl3` 14, `exl3::backend` 6, `exl3::qwen4` 18, `exl3::generate` 6, `exl3::eval` 11, `exl3::parity` 6); `cargo test --bin rustingstrata --profile dev` -> 111 passed; `cargo build --release` exit 0. Synthetic-checkpoint CPU CLI smoke via `eval` helpers covered bench JSON/Markdown, perplexity `--ref-out`/`--kld-base`, kl self-reference and the error paths. Not run: real-checkpoint CPU bench/perplexity/kl (minutes per token on this host) and any CUDA runtime path (no NVIDIA device; parity tests skipped).
+- Real-checkpoint EXL3 `bench` CPU smoke (release binary, local `Qwen4-35B-A3B-exl3-3.17bpw`, no GPU): `bench --pp 2 --tg 1 --warmup 0 --reps 1 --json` exited 0 in 116.6 s, `strata.bench.v1` record with `backend:"cpu"`, `ctx:1048576`, `kv:"kvarn4v2"`, `mtp:0`, `peak_ram_mib:4851`, no drafts/expert/VRAM fields. At ~1 min per CPU token the 2-token prefill rate rounds to `0.0` tok/s at one decimal, and `--tg 1` has no post-pick decode step (a short-bench artifact shared with the GGUF bench path); real speed figures need a GPU.
 
 ## Remaining tasks (in order)
 
-1. **Full EXL3 and KVarN implementation** (in progress; done this pass: dense checkpoint-precision CUDA path, fused
-   expert SwiGLU, pinned hot modules + auto device budget + stats, `generate`/`chat` dispatch):
+1. **Full EXL3 and KVarN implementation** (in progress; done: dense checkpoint-precision CUDA path, fused
+   expert SwiGLU, pinned hot modules + auto device budget + stats, persistent routing-count placement of hot
+   routed experts with pin headroom, `generate`/`chat` dispatch, `bench`/`perplexity`/`kl` on EXL3 directories,
+   CUDA/CPU parity harness):
    - Move attention/GDN/PLE/norm/MoE routing math, KVarN tile quantize/dequantize/attention and ring-codec
      token-embedding/ngram decode onto CUDA; remove per-linear host<->device activation copies.
-   - Add a cross-layer persistent expert placement policy/prefetch (pinned hot modules + LRU is the current state;
-     routed experts are still pure LRU within the remaining budget).
-   - Run CUDA/CPU numeric parity, real-checkpoint `generate`/`chat` and `exl3` `bench`/`kl` support, and add
-     hardware results to docs.
+   - Add cross-layer expert prefetch/async uploads (placement exists: the hottest routed experts by observed
+     routing counts are pinned after each successful prefill; unpinned experts stay LRU).
+   - Run the CUDA/CPU parity harness on hardware, real-checkpoint `generate`/`chat`/`bench`/`perplexity`/`kl`
+     runs, and add hardware results to docs.
 2. **Make KVarN part of the normal `--kv` args**:
    - Integrate `TilePool` and multi-bit KVarN specs into the GGUF `gpu_model` KV allocation and attention path.
    - Expose KVarN specs through `--kv` (including `--k`/`--v`, presets and router files), with validation,
      capacity/workspace accounting, and clear errors/fallback for unsupported combinations.
-3. **Clean up and fix all documentation** (last task; partially done in this pass via the reconciliation list):
+3. **Clean up and fix all documentation** (last task; partially done: the EXL3/KVarN/server reconciliation list
+   and the EXL3 evaluation/placement updates are in; the full-doc audit remains):
    - Audit every doc against the implemented CLI/flags/runtime, remove stale or contradictory claims, and align
      README/status/roadmap/usage/server/quantization docs.

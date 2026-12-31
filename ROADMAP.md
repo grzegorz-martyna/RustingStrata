@@ -45,12 +45,16 @@ before it ships.
    expert placement/cache with CPU offload (like the GGUF engine), CUDA attention/KVarN tiles, CUDA ring-codec
    decode for token embeddings and n-grams, no per-call host round-trips, plus parity checks and benchmarks.
    Done: dense weights in checkpoint precision on CUDA, fused expert SwiGLU, pinned hot non-expert modules/dense
-   weights with an auto free-VRAM budget and `BackendStats`, and `generate`/`chat` dispatch. Still CPU: attention,
-   GDN, PLE, norms, MoE routing, KVarN tiles/attention, ring-codec decode, and per-linear activation copies; the
-   routed-expert cache is plain LRU within the remaining budget. CUDA serving remains correctness/smoke level
-   (~0.3 tok/s on a 6 GB GTX 1660 before this pass) until attention/KVarN move to the device and parity is run.
+   weights with an auto free-VRAM budget and `BackendStats`, persistent placement of hot routed experts from
+   observed routing counts (leaving pin-budget headroom for streaming), `generate`/`chat` dispatch, and `bench`/
+   `perplexity`/`kl` on EXL3 directories. Still CPU: attention, GDN, PLE, norms, MoE routing, KVarN
+   tiles/attention, ring-codec decode, and per-linear activation copies; routed-expert prefetch/async upload is
+   not implemented and unpinned experts remain LRU. CUDA serving remains correctness/smoke level (~0.3 tok/s on
+   a 6 GB GTX 1660 before this pass) until attention/KVarN move to the device and parity is run on hardware; a
+   CUDA/CPU parity harness (`src/exl3/parity.rs`) now exists and skips without a GPU.
 2. **Make KVarN part of the normal `--kv` args.** Wire `TilePool`/multi-bit KVarN specs into the GGUF `gpu_model`
    KV allocation and attention path, expose the specs through `--kv` (including `--k`/`--v`, presets and router
    files), with validation and clear fallback/errors.
 3. **Clean up and fix all documentation.** Last: audit every doc against the implemented CLI/flags/runtime,
-   remove stale or contradictory claims, and align status/roadmap/usage/server/quantization docs.
+   remove stale or contradictory claims, and align status/roadmap/usage/server/quantization docs. Partial: the
+   EXL3/KVarN/server reconciliations are done; the full-doc audit remains.
