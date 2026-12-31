@@ -26,6 +26,7 @@ Install/quick start/headline numbers: [README](../README.md). Implementation sta
 |---|---|
 | [SUPPORTED_GPUS.md](SUPPORTED_GPUS.md) | Every GPU tried |
 | [AMD.md](AMD.md) | AMD issues and report checklist |
+| [INTEL_ARC.md](INTEL_ARC.md) | Intel Arc (Vulkan) notes |
 | [HIP.md](HIP.md) | HIP/ROCm backend |
 | [DEEPSEEK_L40S.md](DEEPSEEK_L40S.md) | DeepSeek-V4.1 settings on 2x L40S |
 | [baseline.md](baseline.md) | llama.cpp baseline and `--n-cpu-moe` sweep on RTX 3060 |

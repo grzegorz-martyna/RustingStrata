@@ -34,7 +34,7 @@ The rows from Gemma 4 down have their own forward:
 - `rustingstrata calibrate` measures their prefill chunk too, except for DeepSeek. See [CALIBRATION.md](CALIBRATION.md).
 
 Every model runs with `chat`, `generate`, `serve` and `bench`. `score` runs the Qwen-family rows, MiniCPM5, Kolibri 1.1,
-GigaChat 4, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
+GigaChat 4, Muse Glimmer 1.5, NemoChonk Nano, Kaze-T1 and Inkling 2. `check` is in [USAGE.md](USAGE.md). Image input is in [VISION.md](VISION.md).
 
 VRAM variables of these models:
 

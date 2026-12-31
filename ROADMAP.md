@@ -36,7 +36,8 @@ before it ships.
 
 ## Model formats
 
-- Load Hugging Face Safetensors directly. Today the main models load only from GGUF.
+- Load other Hugging Face Safetensors checkpoints directly. EXL3 Qwen4/EXL3-KFC directories already load from
+  safetensors; the main GGUF engine still loads only GGUF.
 - Load the common quantized formats: FP8, AWQ, GPTQ and EXL2.
 
 ## EXL3 and KVarN (next tasks, in order)
@@ -54,7 +55,10 @@ before it ships.
    CUDA/CPU parity harness (`src/exl3/parity.rs`) now exists and skips without a GPU.
 2. **Make KVarN part of the normal `--kv` args.** Wire `TilePool`/multi-bit KVarN specs into the GGUF `gpu_model`
    KV allocation and attention path, expose the specs through `--kv` (including `--k`/`--v`, presets and router
-   files), with validation and clear fallback/errors.
-3. **Clean up and fix all documentation.** Last: audit every doc against the implemented CLI/flags/runtime,
-   remove stale or contradictory claims, and align status/roadmap/usage/server/quantization docs. Partial: the
-   EXL3/KVarN/server reconciliations are done; the full-doc audit remains.
+   files), with validation and clear fallback/errors. Partial: KVarN names parse and validate through
+   `--kv`/`--k`/`--v` (presets, explicit `kvarn<k>v<v>[_g64|_g128]`, K/V combination, router/preset files pass
+   through) and run on the CPU reference GGUF KV path (`Model`: `TilePool` tiles, f32 stage, per-call dequantize);
+   CUDA/HIP/Vulkan reject KVarN clearly. Remaining: tile store/materialize/attention kernels in `gpu_model` with
+   KV allocation, workspace/capacity accounting and hardware parity/benchmarks.
+3. **Clean up and fix all documentation.** Done: every doc audited against the implemented CLI/flags/runtime;
+   stale or contradictory claims removed and README/status/roadmap/usage/server/quantization docs aligned.

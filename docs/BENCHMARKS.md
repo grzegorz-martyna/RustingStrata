@@ -1,7 +1,7 @@
 # Benchmarks
 
 Every model RustingStrata runs, measured against llama.cpp. Some are also measured against other engines. Raw logs and
-older runs are in the [benchmark history](README.md#benchmark-history). See [how to compare engines](COMPARING.md) for a reproducible setup.
+older runs are in the [benchmark history](README.md#hardware-and-history). See [how to compare engines](COMPARING.md) for a reproducible setup.
 
 Rules for every entry:
 
@@ -272,7 +272,9 @@ llama-perplexity -m M1 -f CORPUS -c 512 --chunks 36 --kl-divergence --kl-diverge
 | RustingStrata `f79d72c`, same + `--vram-margin 272` | 1,219 | **43.07 tok/s** (43.0-43.1) | **645.7 tok/s** (642.5-647.3) |
 | Strata 0.2.24 | ~40% hit rate | 43.1-43.3 tok/s | 536-549 tok/s |
 
-The rows name the settings of the measured commits. On the current build the tuned configuration is:
+The rows name the settings of the measured commits; on the current build `STRATA_ARENA=1`, `STRATA_PIN=1` and
+`STRATA_PREFILL_CPU=1` are `--arena`, `--pin` and `--prefill-cpu`, and `STRATA_NO_Z`/`STRATA_STAGE_GROUPS` no longer
+exist. On the current build the tuned configuration is:
 
 ```bash
 rustingstrata serve --model MODEL.gguf --gpu --ctx 8192 --mtp 0 --arena --pin --prefill-cpu

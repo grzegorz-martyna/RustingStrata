@@ -48,7 +48,7 @@ With several GPUs (`--device 0,1`) calibrate keeps the free-VRAM layer split. `-
 
 | Value | Searched | Applies to |
 |---|---|---|
-| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, NemoChonk Nano, Inkling 2 (capped at 256). DeepSeek has none. |
+| `chunk` | `--chunk-values` | Main engine, Gemma 4, GLM, Hy4, Kolibri, GigaChat 4, Raon-1 mini, Muse Glimmer 1.5, NemoChonk Nano, Inkling 2 (capped at 256). DeepSeek has none. |
 | `mtp` | `0,1,2,4` | Main-engine models with a draft head, otherwise `0` only. |
 | `short` | 32 and one value just above each `--pp` depth (default `32,129,513,2049`) | Main engine only. |
 
@@ -63,8 +63,8 @@ score = sqrt((prefill / baseline_prefill) · (decode / baseline_decode))
 ```
 
 - The baseline uses the default chunk, short-prompt threshold 32, the physical core count and no drafts.
-- That chunk is 4096 for the main engine, 256 for Gemma 4, 512 for GLM, 1024 for Hy4 and Kolibri, 256 for NemoChonk Nano. For Inkling 2
-  `calibrate` starts from 256.
+- That chunk is 4096 for the main engine; 512 for GLM; 1024 for Hy4, Kolibri and GigaChat 4; and 256 for Gemma 4,
+  NemoChonk Nano, Muse Glimmer 1.5, Raon-1 mini and Inkling 2.
 - Another chunk is searched only when it splits some `--pp` prompt differently from the default chunk: below the default, the longest `--pp` must reach the default; above it, the longest must be longer. Values dropped for this, for `--ctx` or for the Inkling 2 cap are printed with the reason, and so is the default chunk when it is added.
 - A candidate wins when it is more than 2% better than the baseline. If none is, the file holds the baseline's
   settings with score 1.02.
@@ -110,7 +110,7 @@ name holds the backend that opened and the device order (`-vulkan`, `-dev0-1`).
 | `workloads` | `pp`, `tg` and `task` of each workload. |
 | `spec` | Per task: `spec_type`, `draft_max`, `ngram_n`, `acceptance_pct`. |
 
-The file has no `kv`, `threads` or `split` key.
+The file has no `kv` or `split` key; `threads` appears only when the thread pass found a gain.
 
 ## Run again, or ignore the file
 

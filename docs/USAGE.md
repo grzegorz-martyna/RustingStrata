@@ -12,11 +12,13 @@ A server for other people: [HOSTING.md](HOSTING.md). Measured speeds: [BENCHMARK
 | `chat --model M` | Chat in the terminal. `-n` limits a reply (default 2048 tokens). `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `generate --model M --prompt TEXT` | Generates `-n` tokens (default 32). `--prompt -` reads stdin. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `serve` | Chat page and API server for GGUF models and EXL3 Qwen4 checkpoint directories. See [Server API](#server-api). |
+| `rpc-worker --model M` | Serves layers of a model to another machine. See [RPC.md](RPC.md). |
 | `bench --model M` | Deterministic greedy speed test. One discarded warmup pass per `--pp` depth, then `--reps` timed runs; Markdown table by default, `--json` for one JSON record. Defaults: `--pp 512,4096`, `--tg 128`, `--reps 3`, `--warmup 1`, `--seed 42`. Short flags: `-m/-p/-n/-r`; also available as the `rs-bench` binary alias. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `perplexity --model M --file F` | Chunked perplexity (`--ctx-len` default 512, `--chunks N`); `--ref-out FILE` saves standardized logits reference, `--kld-base FILE` keeps legacy llama.cpp q16-prob format. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `kl --model M --ref FILE` | Forward `D_KL(P \|\| Q)` median/mean/p99/max, both PPLs and top-1 agreement against a `perplexity --ref-out` file; `--json` optional. Aliases: `kl-div`, `kl-divergence`; `--ref-logits` is a `--ref` alias. `M` is a GGUF or an EXL3 Qwen4 checkpoint directory. |
 | `exl3 --model DIR` | Inspect EXL3 checkpoint: rates/codebooks, mixed-K/half-bit ragged accounting, honest RAM/VRAM residency, optional `--smoke` CPU/CUDA forward. See [QUANTIZATION.md](QUANTIZATION.md). |
 | `calibrate --model M` | Measures the best settings for this machine. See [Calibration](#calibration). |
+| `calibrate spec` | Measures the best speculative draft settings. See [CALIBRATION.md](CALIBRATION.md#speculative-decoding-calibrate-spec). |
 | `stats` | Prints what `serve` answered over all runs, by model and by API key name. |
 | `update` | Replaces the binary with the newest release. `update --check` only checks. |
 | `info`, `check`, `score` | Developer tools. Run them with `--help`. |
@@ -274,8 +276,8 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
 
 | Flag | Default | What it does |
 |---|---|---|
-| `--kv TYPE` | `f16` | `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. |
-| `--k TYPE`, `--v TYPE` | from `--kv` | CUDA: one half alone, such as `--k f16 --v q4`. No `turbo4-3`, `turbo4-2`, `turbo3-2`. |
+| `--kv TYPE` | `f16` | Legacy (GPU): `f16`, `q8`, `q5`, `q4`, `q2`, `turbo4`, `turbo4-3`, `turbo4-2`, `turbo3`, `turbo2` or `turbo3-2`. KVarN (CPU reference, omit `--gpu`): `kvarn_ref`, `kvarn2`..`kvarn8`, `kvarn4v2`, `kvarn5v4`, `kvarn6v4`, `kvarn8v4`, or explicit `kvarn<k>v<v>[_g64\|_g128]` (e.g. `kvarn_k4v2_g64`). See [KVarN](#kvarn). |
+| `--k TYPE`, `--v TYPE` | from `--kv` | One half alone, on CUDA, HIP and Vulkan, or a KVarN name on the CPU reference path (`--kv kvarn4 --v kvarn2` selects `kvarn4v2`). No `turbo4-3`, `turbo4-2`, `turbo3-2` as `--k`/`--v` values. |
 
 - `q8` halves the KV cache (345 instead of 650 MB at 32K). 32K decode is about 6% slower, 32K prefill 14%.
 - `q4` and `q2` take about 28% and 19% of the f16 size, for very long contexts. q2 differs most from f16.
@@ -284,7 +286,7 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   half, and a `turbo3` half is 3-bit like `turbo3`, not 4-bit.
 - Every type but `f16` rounds keys and values, so the output can differ.
 - The head size must be a multiple of 32. `--llama-numerics` needs the f16 cache.
-- Vulkan takes `f16`, `q8`, `q4`, `q2` and `turbo*` (including split `--k` / `--v`).
+- Vulkan takes `f16`, `q8`, `q5`, `q4` and `q2` (including split `--k` / `--v`); `turbo*` is refused unless `STRATA_VK_TURBO=1` is set.
 - Give `calibrate` the `--kv`, `--k` and `--v` of the runs that will use the result.
 - A model with experts keeps `--ctx` of K/V for its one slot: the expert slots take the VRAM a cache that started
   small would grow into. `STRATA_KV_GROW_MOE=1` starts it at 512 positions and doubles it when needed, and the expert
@@ -295,6 +297,20 @@ settings: ctx 32768, kv q8, chunk 2048 (calibration), mtp 1 (preset), short 32 (
   KV cache". A line says where the window starts. Greedy output equals a full cache attending through the same window.
   The window drops BOS and the system prompt once it passes them, so it is off by default. With `--mtp`, and for a QSA
   model on Vulkan, the error stays.
+
+#### KVarN
+
+KVarN names are accepted through `--kv`/`--k`/`--v` and currently run on the CPU reference KV path (`--kv` without
+`--gpu`). Presets and specs are listed in the table above; bits are `{2,3,4,5,6,8}` (no `kvarn7`). Both K and V must
+be KVarN and share the group (`--kv kvarn4 --v kvarn2` selects `kvarn4v2`; `--kv kvarn_k4v2_g64` uses group 64). A
+KVarN cache needs `n_head_kv * head_dim` in `64, 128, 256, 512`. CUDA, HIP and Vulkan KV paths reject KVarN with a
+clear error for now; `calibrate` (GPU-only) also rejects it. EXL3 Qwen4 selects its KVarN spec with
+`STRATA_EXL3_KVARN` (default `kvarn4v2`), not `--kv`.
+
+```bash
+rustingstrata generate --model "$M" --fast-cpu --kv kvarn4v2 --prompt "Hello" -n 16
+rustingstrata bench --model "$M" --kv kvarn4 --v kvarn2 --pp 128 --tg 16
+```
 
 #### KV cache in host RAM
 
@@ -320,7 +336,7 @@ the whole cache each token.
   memory type fails the load.
 - On CUDA and HIP a dense attention layer decodes on the CPU, on every logical core (`STRATA_HA_THREADS` sets the
   count), and reads its whole cache each token, so it slows down as the context grows. That needs `--kv f16`, `q8`
-  or `q4`; with `q2`, a turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead. On
+  or `q4`; with `q5`, `q2`, a turbo type or different `--k` and `--v` types the GPU reads the cache over PCIe instead. On
   Vulkan every layer takes that GPU-over-PCIe path.
 - A layer with sparse attention (Qwen4's) or a sliding window decodes on the GPU, which reads only the rows it attends
   to over PCIe, so a long context costs it little. A layer with attention sinks also decodes on the GPU, but reads its
@@ -801,6 +817,7 @@ Experts that do not fit in VRAM are read from the GGUF through the page cache.
 | `STRATA_DIRECT_ROWS` | `1` reads n-gram table rows with `O_DIRECT` on any file system, `0` never. |
 | `STRATA_HUGEPAGE=1` | Asks for huge pages on the model map. |
 | `STRATA_KV_HOST=all`, `STRATA_KV_HOST=N` | The KV cache in host RAM: every attention layer, or those from block N on (counted from 0). CUDA, HIP and Vulkan (GPU reads over PCIe; no CPU decode attention). The `--kv-host` flag overrides it. See [KV cache in host RAM](#kv-cache-in-host-ram). |
+| `STRATA_VK_TURBO=1` | Lets Vulkan use `turbo*` KV formats (`--kv turbo4` etc.); refused by default. |
 | `STRATA_HA_THREADS=N` | Threads of the CPU decode attention over a host-RAM KV cache. Default: every logical core. |
 | `STRATA_HA_NO_STAGE=1` | Prefill reads a host-RAM KV cache over PCIe instead of a VRAM copy. |
 | `STRATA_HA_MAILBOX=1` | The CPU attention waits on a spinning thread instead of a stream host function (measured the same). |

@@ -16,7 +16,8 @@ GGUF). The general flag reference is in [USAGE.md](USAGE.md).
 
 DeepSeek needs the 1214 text shards and matching projector. The older 1017 text weights lack the image routing bias.
 Use `--image` on the first chat turn or send `image_url` blocks to `/v1/chat/completions`. The server recomputes
-image prompts so different images of the same size cannot share stale attention state. Video is unsupported.
+image prompts so different images of the same size cannot share stale attention state. DeepSeek projectors take
+images only; video is unsupported for them.
 The default limit is 1024 tokens per image, including a start token, one newline per row and an end token.
 
 Run the projector check with the [AtomicChat GGUF](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF).

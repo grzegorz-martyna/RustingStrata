@@ -4,7 +4,7 @@ Two subsystems are implemented as library modules with tests and explicit seams:
 
 | Subsystem | Source | Status |
 |---|---|---|
-| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. Used for full-attention KV in the EXL3 Qwen4 runtime (`STRATA_EXL3_KVARN`, default `kvarn4v2`); the GGUF `serve` cache still selects legacy formats with `--kv`/`--k`/`--v`. |
+| KVarN multi-bit KV tiles/pool | `src/kvarn/` | Library backend API + tests. Used for full-attention KV in the EXL3 Qwen4 runtime (`STRATA_EXL3_KVARN`, default `kvarn4v2`) and for the GGUF CPU reference KV cache (`--kv`/`--k`/`--v` with KVarN names, no `--gpu`). GPU KV paths (CUDA/HIP/Vulkan) still select legacy formats and reject KVarN with a clear error. |
 | EXL3 weights + mixed-K/half-bit MoE | `src/exl3/`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu` | Standalone loader, CPU reference, CUDA fused trellis + dense backend, `rustingstrata exl3` CLI, and Qwen4 EXL3 runtime + `serve`/`generate`/`chat`/`bench`/`perplexity`/`kl` (`src/exl3/{qwen4,chat,generate,eval}.rs`). Header/schema validation covers the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` and local Qwen4 `3.17bpw` layouts. The GGUF engine loader remains GGUF-only; EXL3 checkpoint directories dispatch to the Qwen4 runtime. CUDA/CPU parity tests live in `src/exl3/parity.rs` and skip without a device. |
 
 ## KVarN
@@ -13,9 +13,11 @@ Tags travel with every tile: `KvarnSpec` (K bits, V bits, group size, scale layo
 
 | API | Purpose |
 |---|---|
-| `KvarnSpec::preset` / `from_str` | Common symmetric low/mid-bit, asymmetric K/V splits, and f16 reference fallback |
+| `kvarn::spec::parse` / `names` (`PRESETS`), `KvarnSpec::canonical_name` | Presets (symmetric/asymmetric splits, f16 reference fallback) and explicit `kvarn<k>v<v>[_g64\|_g128]` specs |
+| `kvarn::args::resolve_sides` / `side_spec` / `spec_from_env` | Combine `--kv`/`--k`/`--v` K vs V KVarN names (same group, both KVarN) and read the selected spec from `STRATA_KV_K`/`STRATA_KV_V`/`STRATA_KV` |
 | `KvarnSpec::geometry`, `record_bytes` | Block-aligned tile geometry/byte accounting |
 | `TilePool::new` | Pre-allocated pool; fixed decode workspace subtracted before max KV capacity |
+| `alloc_standalone`, `seal_tokens`, `dequant_tile` | Append-only single-sequence tiles for the CPU reference cache; token-major `[group, head_dim]` seal/dequantize |
 | `acquire_cancellable`, `seal_job`, `prepare_seal`, `commit`, `finish` | Job lifecycle, cancellation, immediate recycle of unshared tiles |
 | `rollback` | Generation-guarded MTP rollback; shared prefix tiles remain readable |
 | `tiles_meta`, `tile_meta`, `accounting_report`, `kv_tile_capacity`, `kv_tile_capacity_with_overhead` | Tag/refcount inspection and honest capacity accounting (workspace/overhead subtracted before capacity) |
@@ -23,7 +25,13 @@ Tags travel with every tile: `KvarnSpec` (K bits, V bits, group size, scale layo
 - Variance normalize + block rotation/Hadamard, quantize/dequantize, float attention accumulation, f16 reference fallback exact records.
 - Ref-counted prefix reuse and LRU eviction only of idle unshared tiles; `finish`/aborted acquire recycles unshared tiles.
 - CUDA profiler over-reservation clamp lives in the pool capacity path (`kv_tile_capacity_with_overhead`): workspace/overhead is subtracted before capacity.
-- Legacy live server cache options: see [USAGE.md#kv-cache](USAGE.md#kv-cache).
+- Live cache options (legacy GPU formats and KVarN `--kv` on the CPU reference path): see [USAGE.md#kv-cache](USAGE.md#kv-cache).
+
+GGUF `--kv` KVarN (CPU reference path): `--kv kvarn4v2` (or `--k`/`--v` KVarN names) stores attention-layer K/V in
+`TilePool` tiles of `spec.group` tokens; completed groups are quantized with `seal_tokens` and the incomplete group
+stays f32, while attention dequantizes referenced tiles per call (no dequant cache) and keeps QSA indexer keys f32.
+`n_head_kv * head_dim` must be 64/128/256/512; MTP/nextn draft layers stay f32. `kvarn_ref` stores f16 records;
+quantized specs round K/V. GPU KV paths (CUDA/HIP/Vulkan) and `calibrate` reject KVarN for now.
 
 ## EXL3
 
@@ -55,4 +63,4 @@ rustingstrata exl3 --model /path/checkpoint --json --list
 
 Honest memory report: `Exl3Model::plan_residency` and `rustingstrata exl3` print weights, codebook LUTs, aux tables, host workspace, device weights, device workspace, device overhead, total RAM and total/budget VRAM. Mixed-K reporting compares actual ragged bytes against max-width padded bytes.
 
-Caveat: CUDA/CPU numeric parity of the EXL3 and dense kernels is not run on this host (no NVIDIA device; NVRTC compile checks cover sm_75/sm_80). A parity test harness (`src/exl3/parity.rs`: EXL3 linears with bias, ragged mixed-rate experts, dense F32/F16/BF16, fused SwiGLU) runs automatically on a CUDA host and skips cleanly without one, and ring-codec decode/lookup still has no CUDA kernel (CPU mmap decode). Qwen4 EXL3 `serve` was smoke-tested end-to-end on the local `3.17bpw` checkpoint with CUDA (non-stream, stream + prefix cache reuse, thinking budget, client-disconnect cancellation); token-embedding and n-gram ring-codec lookup were validated numerically against the same checkpoint (4 token-embedding rows rms `6.56e-3`; n-gram lookup 16 heads x 128 with K=8 over 128 shards, 4096 values rms `2.51e-1`). `generate`/`chat`/`bench`/`perplexity`/`kl` CLI dispatch for EXL3 directories is wired (`src/exl3/{generate,eval}.rs`); synthetic-fixture CPU tests ran for all of them, plus one real-checkpoint CPU `generate -n 1` run and a real-checkpoint `exl3 --json` inspection (recorded in IMPLEMENTATION_STATUS.md). Dense linears stay in checkpoint precision (F16/BF16/F32) and use CUDA dense kernels; dense weights and non-expert EXL3 modules are pinned on the device while they fit the pinned budget; after prefill the hottest routed experts by observed routing counts are pinned until the budget cap, with unpinned experts following LRU and no prefetch/async upload. Still CPU-only: attention/GDN/PLE/norm/MoE routing math, KVarN tile quantize/dequantize/attention, ring-codec decode, and per-linear activation upload/download (only the three expert SwiGLUs are fused on device). Hardware parity, real-checkpoint `generate`/`chat` runs, hardware benchmarks, and `--kv` KVarN integration remain open; see [ROADMAP.md](../ROADMAP.md). Runtime details: [exl3-qwen4-impl.md](exl3-qwen4-impl.md).
+Caveat: CUDA/CPU numeric parity of the EXL3 and dense kernels is not run on this host (no NVIDIA device; NVRTC compile checks cover sm_75/sm_80). A parity test harness (`src/exl3/parity.rs`: EXL3 linears with bias, ragged mixed-rate experts, dense F32/F16/BF16, fused SwiGLU) runs automatically on a CUDA host and skips cleanly without one, and ring-codec decode/lookup still has no CUDA kernel (CPU mmap decode). Qwen4 EXL3 `serve` was smoke-tested end-to-end on the local `3.17bpw` checkpoint with CUDA (non-stream, stream + prefix cache reuse, thinking budget, client-disconnect cancellation); token-embedding and n-gram ring-codec lookup were validated numerically against the same checkpoint (4 token-embedding rows rms `6.56e-3`; n-gram lookup 16 heads x 128 with K=8 over 128 shards, 4096 values rms `2.51e-1`). `generate`/`chat`/`bench`/`perplexity`/`kl` CLI dispatch for EXL3 directories is wired (`src/exl3/{generate,eval}.rs`); synthetic-fixture CPU tests ran for all of them, plus one real-checkpoint CPU `generate -n 1` run and a real-checkpoint `exl3 --json` inspection (recorded in IMPLEMENTATION_STATUS.md). Dense linears stay in checkpoint precision (F16/BF16/F32) and use CUDA dense kernels; dense weights and non-expert EXL3 modules are pinned on the device while they fit the pinned budget; after prefill the hottest routed experts by observed routing counts are pinned until the budget cap, with unpinned experts following LRU and no prefetch/async upload. Still CPU-only: attention/GDN/PLE/norm/MoE routing math, KVarN tile quantize/dequantize/attention, ring-codec decode, and per-linear activation upload/download (only the three expert SwiGLUs are fused on device). `--kv` KVarN works on the CPU reference GGUF path (TilePool tiles, per-call dequantize); GPU KV paths still select legacy formats and reject KVarN. Hardware parity, real-checkpoint `generate`/`chat` runs and hardware benchmarks remain open; see [ROADMAP.md](../ROADMAP.md). Runtime details: [exl3-qwen4-impl.md](exl3-qwen4-impl.md).
