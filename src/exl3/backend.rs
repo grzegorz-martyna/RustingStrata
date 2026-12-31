@@ -394,8 +394,10 @@ pub trait Exl3Backend {
         self.forward(down, None, 0, &act, 1)
     }
 
-    /// Keep one EXL3 module resident on the device (never evicted by the expert LRU). No-op on CPU.
-    fn pin_linear(&self, _linear: &Exl3Linear) -> Result<()> { Ok(()) }
+    /// Keep one EXL3 module resident on the device (never evicted by the expert LRU). Returns `true` when the
+    /// module is pinned or already pinned, `false` when the device cache cannot admit it (a refused absent
+    /// module is not uploaded). No-op on CPU, which always returns `true`.
+    fn pin_linear(&self, _linear: &Exl3Linear) -> Result<bool> { Ok(true) }
 
     /// Keep one dense linear weight resident on the device. No-op on CPU.
     fn pin_dense(&self, _key: &str, _k: usize, _n: usize, _w: &DenseWeight) -> Result<()> { Ok(()) }
@@ -720,7 +722,7 @@ mod tests {
         let gate = linear("gate", rate, cb, 8, 8, payload.clone());
         let up = linear("up", rate, cb, 8, 8, payload.clone());
         let down = linear("down", rate, cb, 8, 8, payload);
-        backend.pin_linear(&gate).unwrap();
+        assert!(backend.pin_linear(&gate).unwrap(), "CPU pin_linear admits every module");
         let mut state = 0x1234_u64;
         let act_in: Vec<f32> = (0..128).map(|_| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);

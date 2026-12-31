@@ -8,7 +8,9 @@
 //! kernel derives each expert's own payload offset, so no expert is padded to the widest rate.
 //!
 //! Device weight cache: one byte-budgeted LRU holds both EXL3 modules and dense linear weights. Hot non-expert
-//! modules and dense weights are pinned (never evicted) by the runtime, while routed experts stay LRU/offloaded.
+//! modules and dense weights are pinned (never evicted) by the runtime, while routed experts stay LRU/offloaded
+//! unless the runtime places the hottest ones into the pinned set. Pinned admission reserves streaming headroom
+//! (`min(budget / 8, 64 MiB)`) so the pinned set never consumes the space an unpinned expert upload needs.
 //! The default budget comes from free device memory minus a reserve (`STRATA_EXL3_GPU_CACHE_MB` overrides it,
 //! `STRATA_EXL3_GPU_RESERVE_MB` changes the reserve).
 
@@ -232,11 +234,18 @@ fn auto_budget_from_free(free: usize, reserve: usize) -> usize {
     free - hold
 }
 
-/// Admit a hot module/dense weight into the pinned set only while the pinned bytes still fit the device budget.
-/// Modules beyond the budget stay in the evictable LRU, so a small GPU falls back to the old LRU behaviour
-/// instead of overcommitting VRAM with module uploads that exceed the budget.
+/// Streaming headroom reserved inside the device budget for unpinned expert uploads: one eighth of the budget,
+/// capped at 64 MiB. A pinned set can use at most `budget - pin_reserve(budget)`, which guarantees an unpinned
+/// streaming upload of up to the reserve size fits under the hard cache budget without evicting pinned modules.
+fn pin_reserve(budget: usize) -> usize {
+    (budget / 8).min(64 << 20)
+}
+
+/// Admit a hot module/dense weight into the pinned set only while the pinned bytes plus the streaming reserve fit
+/// the device budget. Modules beyond the budget stay in the evictable LRU, so a small GPU falls back to the old
+/// LRU behaviour instead of overcommitting VRAM with module uploads that exceed the budget.
 fn admit_pin(pinned_bytes: usize, incoming_bytes: usize, budget: usize) -> bool {
-    pinned_bytes.saturating_add(incoming_bytes) <= budget
+    pinned_bytes.saturating_add(incoming_bytes).saturating_add(pin_reserve(budget)) <= budget
 }
 
 fn budget_for_gpu(gpu: &Gpu) -> usize {
@@ -282,6 +291,8 @@ struct LruEntry<V> {
 }
 
 /// Byte-budgeted LRU map. Maps contain no CUDA state so the recency/budget behavior is unit-testable directly.
+/// `budget` stays a hard cap for eviction planning; only pinned admission (via [`admit_pin`]) holds back the
+/// streaming reserve.
 struct LruCache<K, V> {
     entries: HashMap<K, LruEntry<V>>,
     clock: u64,
@@ -366,6 +377,12 @@ impl<K: Eq + Hash, V> LruCache<K, V> {
 
     fn pinned_bytes(&self) -> usize {
         self.entries.values().filter(|e| e.pinned).fold(0usize, |acc, e| acc.saturating_add(e.bytes))
+    }
+
+    /// Whether a new entry of `incoming_bytes` could be admitted to the pinned set right now (pinned set plus
+    /// incoming plus streaming reserve must fit the budget). Evicting unpinned entries cannot change this.
+    fn can_pin(&self, incoming_bytes: usize) -> bool {
+        admit_pin(self.pinned_bytes(), incoming_bytes, self.budget)
     }
 
     #[cfg(test)]
@@ -643,25 +660,32 @@ impl<'a> Exl3CudaBackend<'a> {
         self.cache_dense_locked(&mut cache, key, k, n, w, false)
     }
 
-    /// Keep one EXL3 module resident: upload it if needed and mark it pinned so the LRU skips it forever.
-    fn pin_linear_impl(&self, linear: &Exl3Linear) -> Result<()> {
+    /// Keep one EXL3 module resident: upload it if needed and mark it pinned so the LRU skips it forever. Returns
+    /// `true` when the module is pinned or already pinned, `false` when the pinned budget (minus the streaming
+    /// reserve) refuses admission; a refused absent module is not uploaded or evicted for.
+    fn pin_linear_impl(&self, linear: &Exl3Linear) -> Result<bool> {
         let plan = plan_kernel(linear, None, 0)?;
         let _ = expert_trellis(linear, &plan)?;
         let sizes = linear_sizes(linear, &plan)?;
         let key = WeightKey::Linear(self.linear_key(linear, None, &plan));
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("EXL3 CUDA cache lock poisoned"))?;
-        // Already cached: pin it if the pinned budget still fits, otherwise leave it in the evictable LRU.
-        if cache.pin_if_fits(&key).is_some() {
-            return Ok(());
+        // Already cached: pin it if the pinned budget still fits, otherwise leave it in the evictable LRU and
+        // report that admission was refused.
+        if let Some(pinned) = cache.pin_if_fits(&key) {
+            return Ok(pinned);
+        }
+        // Absent: refuse without evicting or uploading when the pinned set plus this module would eat the
+        // streaming reserve. Evicting unpinned entries cannot change the pinned-byte total.
+        if !cache.can_pin(sizes.total) {
+            return Ok(false);
         }
         let evicted = cache.evict_for(sizes.total);
         self.counters.evictions.fetch_add(evicted.len() as u64, Ordering::Relaxed);
         drop(evicted);
         let dev = self.upload(linear, &plan, &sizes)?;
         self.counters.upload_bytes.fetch_add(sizes.total as u64, Ordering::Relaxed);
-        let admit = admit_pin(cache.pinned_bytes(), sizes.total, cache.budget_bytes());
-        cache.insert(key, DeviceWeight::Linear(dev), sizes.total, admit);
-        Ok(())
+        cache.insert(key, DeviceWeight::Linear(dev), sizes.total, true);
+        Ok(true)
     }
 
     fn launch_gemv(&self, dev: &DeviceLinear, plan: &KernelPlan, x_rot: &crate::backend::Buf, y_rot: &crate::backend::Buf) -> Result<()> {
@@ -957,7 +981,7 @@ impl Exl3Backend for Exl3CudaBackend<'_> {
         Ok(y)
     }
 
-    fn pin_linear(&self, linear: &Exl3Linear) -> Result<()> {
+    fn pin_linear(&self, linear: &Exl3Linear) -> Result<bool> {
         self.pin_linear_impl(linear)
     }
 
@@ -1139,12 +1163,27 @@ mod tests {
     }
 
     #[test]
-    fn pin_admission_only_pins_while_the_pinned_set_fits_the_budget() {
-        assert!(admit_pin(0, 100, 100));
-        assert!(admit_pin(100, 100, 200));
-        assert!(!admit_pin(100, 101, 200));
+    fn pin_reserve_is_an_eighth_capped_at_64_mib() {
+        assert_eq!(pin_reserve(0), 0);
+        assert_eq!(pin_reserve(7), 0);
+        assert_eq!(pin_reserve(8), 1);
+        assert_eq!(pin_reserve(250), 31);
+        assert_eq!(pin_reserve(512 << 20), 64 << 20);
+        assert_eq!(pin_reserve(1 << 30), 64 << 20);
+        assert_eq!(pin_reserve(usize::MAX), 64 << 20);
+    }
+
+    #[test]
+    fn pin_admission_only_pins_while_the_pinned_set_plus_reserve_fits_the_budget() {
+        // Reserves: 100 -> 12, 200 -> 25, 250 -> 31.
+        assert!(!admit_pin(0, 100, 100), "the reserve is never available to pinned entries");
+        assert!(admit_pin(0, 88, 100));
+        assert!(!admit_pin(0, 89, 100));
+        assert!(admit_pin(100, 75, 200), "100 + 75 + 25 == 200");
+        assert!(!admit_pin(100, 76, 200));
         assert!(!admit_pin(0, 1, 0));
         assert!(!admit_pin(usize::MAX, 1, 100), "saturating arithmetic must not wrap into fitting");
+        assert!(!admit_pin(0, usize::MAX, 100), "incoming overflow must not wrap into fitting");
 
         let mut cache = LruCache::new(250);
         cache.insert("a", 1, 100, false);
@@ -1152,13 +1191,47 @@ mod tests {
         cache.insert("c", 3, 100, false);
         assert_eq!(cache.pin_if_fits(&"a"), Some(true));
         assert_eq!(cache.pin_if_fits(&"b"), Some(true));
-        // 200 pinned bytes leave 50 of the 250-byte budget, not enough for "c": pinning is refused, the entry
-        // stays unpinned, and the next upload evicts it instead of overcommitting the pinned set.
+        // 200 pinned bytes plus the 31-byte reserve exceeds the 250-byte budget: pinning "c" is refused, the
+        // entry stays unpinned, and the next upload evicts it instead of overcommitting the pinned set.
         assert_eq!(cache.pin_if_fits(&"c"), Some(false));
         assert_eq!(cache.pinned_bytes(), 200);
         assert_eq!(cache.evict_for(100), vec![3]);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.pinned_bytes(), 200);
+    }
+
+    #[test]
+    fn pinned_set_keeps_the_streaming_reserve_free_under_the_hard_budget() {
+        let budget = 1000usize;
+        let reserve = pin_reserve(budget);
+        assert_eq!(reserve, 125);
+        let mut cache = LruCache::new(budget);
+        // 5 * 175 = 875 = budget - reserve is the largest pinned set admission allows.
+        for i in 0..5usize {
+            assert!(cache.can_pin(175), "an absent 175-byte module still fits under budget - reserve");
+            cache.insert(i, i, 175, false);
+            assert_eq!(cache.pin_if_fits(&i), Some(true));
+        }
+        assert_eq!(cache.pinned_bytes(), budget - reserve);
+        // No further pinned admission is possible without touching the reserve, whether the module is present or
+        // absent (the absent path must refuse before evicting/uploading anything).
+        assert!(!cache.can_pin(1));
+        // A sixth 175-byte entry is present but admission refuses to pin it.
+        cache.insert(5, 5, 175, false);
+        assert_eq!(cache.pin_if_fits(&5), Some(false));
+        assert_eq!(cache.pinned_bytes(), budget - reserve);
+        // The reserve stays free: an unpinned upload of exactly the reserve size fits under the hard budget by
+        // evicting only the unpinned contender, never a pinned entry.
+        assert_eq!(cache.evict_for(reserve), vec![5]);
+        cache.insert(6, 6, reserve, false);
+        assert_eq!(cache.bytes(), budget);
+        assert_eq!(cache.pinned_bytes(), budget - reserve);
+        // The next streaming upload evicts the previous unpinned entry and still lands exactly at the budget.
+        assert_eq!(cache.evict_for(reserve), vec![6]);
+        cache.insert(7, 7, reserve, false);
+        assert_eq!(cache.bytes(), budget);
+        assert_eq!(cache.count_pinned(), 5);
+        assert!(cache.evict_for(0).is_empty());
     }
 
     #[test]

@@ -11,12 +11,16 @@ pub mod chat;
 pub mod cli;
 pub mod codebook;
 pub mod embedding;
+pub mod eval;
 pub mod format;
 pub mod generate;
 pub mod qwen4;
 pub mod runtime;
 pub mod safetensors;
 pub mod trellis;
+
+#[cfg(test)]
+mod parity;
 
 pub use backend::{
     CpuExl3Backend, Exl3Backend, Exl3BackendKind, KernelPlan, expert_trellis, plan_kernel,

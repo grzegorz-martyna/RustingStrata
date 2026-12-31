@@ -2466,6 +2466,7 @@ enum Cmd {
     /// timed runs measuring prefill (pp) and decode (tg) separately across configurable `--pp` depths. Prints a
     /// Markdown table with mean (min-max) speed and peak RAM/VRAM; `--json` prints the same record to stdout and
     /// `--json-out PATH` writes it to a file (`strata.bench.v1`; `-` is rejected because stdout keeps the table).
+    /// EXL3 Qwen4 checkpoint directories work too (CPU, or CUDA with `--gpu`; no MTP/drafts).
     Bench {
         #[arg(long, short = 'm')]
         model: PathBuf,
@@ -2495,7 +2496,8 @@ enum Cmd {
     /// context, scored over their second half (the first half prefilled, the rest decoded token by token).
     /// `--kld-base` writes the log-probabilities in llama-perplexity's format, so
     /// `llama-perplexity -m MODEL --kl-divergence --kl-divergence-base FILE` compares llama.cpp's logits with these
-    /// (KLD, top-token agreement and both perplexities) on the same tokens.
+    /// (KLD, top-token agreement and both perplexities) on the same tokens. EXL3 Qwen4 checkpoint directories work
+    /// too (CPU, or CUDA with `--gpu`).
     Perplexity {
         #[arg(long)]
         model: PathBuf,
@@ -2517,7 +2519,8 @@ enum Cmd {
     },
     /// KL-divergence check against a saved standardized reference (`perplexity --ref-out FILE`): re-runs the
     /// reference prompt tokens greedily and reports forward D_KL(P || Q) median (primary), mean, p99, both
-    /// perplexities and top-1 agreement. Prints a Markdown table; `--json` prints one JSON object instead.
+    /// perplexities and top-1 agreement. Prints a Markdown table; `--json` prints one JSON object instead. EXL3
+    /// Qwen4 checkpoint directories work too (CPU, or CUDA with `--gpu`).
     #[command(name = "kl", alias = "kl-div", alias = "kl-divergence")]
     Kl {
         #[arg(long, short = 'm')]
@@ -3275,6 +3278,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             r.finish()?;
         }
         Cmd::Perplexity { model, file, ctx_len: n, chunks, kld_base, ref_out, mut engine } => {
+            if rusting_strata::serve::is_exl3_dir(&model) {
+                return perplexity_exl3(&model, &file, n, chunks, kld_base.as_deref(), ref_out.as_deref(), &engine);
+            }
             let g = engine.open_model(&model)?;
             let tok = Tokenizer::from_gguf(&g)?;
             // ponytail: no BOS at chunk starts (llama-perplexity adds one where the vocabulary asks for it; Qwen does not)
@@ -3358,6 +3364,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
         }
         Cmd::Kl { model, reference, json, mut engine } => {
             ensure_greedy_temperature(&engine, "kl")?;
+            if rusting_strata::serve::is_exl3_dir(&model) {
+                return kl_exl3(&model, &reference, json, &engine);
+            }
             let mut reader = klref::RefReader::open(&reference)?;
             let header = reader.header().clone();
             let (n_vocab, n_ctx, n_chunks) = (header.n_vocab(), header.ctx_len(), header.n_chunks());
@@ -3428,43 +3437,19 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             }
             anyhow::ensure!(reader.rows_read() == header.positions(), "reference has {} unread rows", reader.remaining());
             let summary = klref::KlSummary::new(&kls, nll_ref, nll_candidate, top1_matches, n_vocab, n_chunks)?;
-            if json {
-                println!("{}", serde_json::to_string(&json!({
-                    "schema": "strata.kl.v1",
-                    "model": model.display().to_string(),
-                    "ref": reference.display().to_string(),
-                    "vocab": summary.vocab,
-                    "ctx": n_ctx,
-                    "chunks": summary.chunks,
-                    "positions": summary.positions,
-                    "kl": {
-                        "median": summary.kl_median,
-                        "mean": summary.kl_mean,
-                        "p99": summary.kl_p99,
-                        "max": summary.kl_max,
-                    },
-                    "ppl": {"reference": summary.ppl_ref, "candidate": summary.ppl_candidate},
-                    "top1_matches": summary.top1_matches,
-                    "top1_agreement": summary.top1_agreement,
-                }))?);
-            } else {
-                println!("\n| metric | value |\n|---|---:|\n| positions | {} |\n| vocab | {} |\n| chunks | {} |\n| KL median | {:.6e} |\n| KL mean | {:.6e} |\n| KL p99 | {:.6e} |\n| KL max | {:.6e} |\n| PPL reference | {:.4} |\n| PPL candidate | {:.4} |\n| top-1 agreement | {} / {} ({:.3}%) |",
-                    summary.positions, summary.vocab, summary.chunks,
-                    summary.kl_median, summary.kl_mean, summary.kl_p99, summary.kl_max,
-                    summary.ppl_ref, summary.ppl_candidate,
-                    summary.top1_matches, summary.positions, 100.0 * summary.top1_agreement);
-            }
+            print_kl_summary(&summary, &model, &reference, n_ctx, json)?;
             if let Some(run) = &mut r { run.finish()?; }
         }
         Cmd::Bench { model, pp, tg, reps, warmup, json, json_out, prompt_file, mut engine } => {
             ensure_greedy_temperature(&engine, "bench")?;
+            if rusting_strata::serve::is_exl3_dir(&model) {
+                set_bench_text(prompt_file.as_deref())?;
+                let opts = BenchOpts { tg, reps, warmup, seed: engine.seed.unwrap_or(42), json_out, json_stdout: json };
+                return bench_exl3(&model, pp, &opts, &engine);
+            }
             let _ = effective_kv(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
             let opts = BenchOpts { tg, reps, warmup, seed: engine.seed.unwrap_or(42), json_out, json_stdout: json };
-            if let Some(f) = &prompt_file {
-                let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
-                anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
-                let _ = BENCH_TEXT.set(text);
-            }
+            set_bench_text(prompt_file.as_deref())?;
             let g = engine.open_model(&model)?;
             engine.own_warn(&g);
             let pp = if !pp.is_empty() { pp } else if kazet::is(&g) { vec![32, 384] } else { vec![512, 4096] };
@@ -4540,6 +4525,184 @@ fn decode_greedy_big(m: &mut dyn FnMut(u32) -> Vec<f32>, logits: Vec<f32>, eos: 
         if i + 1 < tg { logits = m(next); }
     }
     n
+}
+
+/// Load `bench --prompt-file` into `BENCH_TEXT`; unset, `prose` uses its built-in paragraph.
+fn set_bench_text(prompt_file: Option<&Path>) -> anyhow::Result<()> {
+    if let Some(f) = prompt_file {
+        let text = std::fs::read_to_string(f).with_context(|| format!("--prompt-file {}", f.display()))?;
+        anyhow::ensure!(!text.trim().is_empty(), "--prompt-file {} is empty", f.display());
+        let _ = BENCH_TEXT.set(text);
+    }
+    Ok(())
+}
+
+/// `bench` for an EXL3 Qwen4 checkpoint: greedy prefill/decode on the CPU (or CUDA with `--gpu`), printed as the
+/// same Markdown table or `strata.bench.v1` record as the GGUF bench. No MTP/drafts; `kv` names the KVarN spec.
+fn bench_exl3(model: &Path, pp: Vec<usize>, opts: &BenchOpts, engine: &Engine) -> anyhow::Result<()> {
+    use rusting_strata::exl3::eval;
+    eval::check_kv_flags(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+    let cfg = rusting_strata::exl3::qwen4::probe(model)?;
+    let pp = if pp.is_empty() { vec![512, 4096] } else { pp };
+    eval::check_bench_shape(&pp, opts.tg, cfg.max_position_embeddings)?;
+    let tok = Tokenizer::from_hf_dir(model)?;
+    let mut m = eval::open(model, engine.gpu, engine.device.first().copied().unwrap_or(0))?;
+    let cancel = rusting_strata::cancel::CancellationToken::shutdown();
+    let eos = tok.eos_ids();
+    let mut results = Vec::with_capacity(pp.len());
+    for n in pp {
+        let ids = prose(&tok, n)?;
+        for _ in 0..opts.warmup {
+            eval::bench_pass(&mut m, &ids, opts.tg, &eos, &cancel)?;
+        }
+        let (mut p, mut d) = (Vec::new(), Vec::new());
+        for _ in 0..opts.reps {
+            let (pp_rate, tg_rate) = eval::bench_pass(&mut m, &ids, opts.tg, &eos, &cancel)?;
+            p.push(pp_rate);
+            d.push(tg_rate);
+        }
+        results.push(BenchResult { pp: n, prefill: Stat::of(&p), decode: Stat::of(&d), bytes_per_token: 0, decode_median: 0.0 });
+    }
+    let kv = eval::kvarn_spec_name();
+    let device: &[usize] = if engine.gpu { &engine.device } else { &[] };
+    let meta = BenchMeta {
+        backend: if engine.gpu { "cuda" } else { "cpu" },
+        backend_arg: None,
+        device,
+        model,
+        ctx: cfg.max_position_embeddings,
+        chunk: engine.chunk(),
+        kv: &kv,
+        mtp: 0,
+        tg: opts.tg,
+        reps: opts.reps,
+        seed: opts.seed,
+        warmup: opts.warmup,
+        peak_ram_mib: None,
+        vram_used_mib: None,
+        vram_total_mib: None,
+        drafts: None,
+    };
+    emit_bench(opts, meta, &results, None, None)?;
+    print_bench_build();
+    Ok(())
+}
+
+/// `perplexity` for an EXL3 Qwen4 checkpoint: the GGUF chunk scheme (prefill the first half, score the second)
+/// and the same `PPL = ...` / `[chunk]ppl,` output, legacy `--kld-base` file and `--ref-out` STRKREF reference.
+fn perplexity_exl3(
+    model: &Path,
+    file: &Path,
+    n: usize,
+    chunks: Option<usize>,
+    kld_base: Option<&Path>,
+    ref_out: Option<&Path>,
+    engine: &Engine,
+) -> anyhow::Result<()> {
+    use rusting_strata::exl3::eval;
+    eval::check_kv_flags(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+    let cfg = rusting_strata::exl3::qwen4::probe(model)?;
+    let tok = Tokenizer::from_hf_dir(model)?;
+    // ponytail: no BOS at chunk starts, as in the GGUF path.
+    let ids = tok.encode(&std::fs::read_to_string(file).with_context(|| format!("--file {}", file.display()))?)?;
+    let n_chunk = if n >= 4 { (ids.len() / n).min(chunks.unwrap_or(usize::MAX)) } else { 0 };
+    anyhow::ensure!(n >= 4 && n_chunk > 0, "{} tokens: need at least one chunk of --ctx-len {n} (>= 4)", ids.len());
+    eval::check_context(n, cfg.max_position_embeddings, "--ctx-len")?;
+    let nv = cfg.vocab_size;
+    let mut m = eval::open(model, engine.gpu, engine.device.first().copied().unwrap_or(0))?;
+    let cancel = rusting_strata::cancel::CancellationToken::shutdown();
+    let mut out = kld_base.map(|p| std::fs::File::create(p).map(std::io::BufWriter::new)).transpose()?;
+    let chunk_ids = &ids[..n_chunk * n];
+    if let Some(o) = &mut out {
+        o.write_all(b"_logits_")?;
+        for v in [n, nv, n_chunk] { o.write_all(&(v as u32).to_le_bytes())?; }
+        for &t in chunk_ids { o.write_all(&t.to_le_bytes())?; }
+    }
+    let mut ref_writer = ref_out.map(|p| -> anyhow::Result<_> {
+        let header = eval::ref_header(nv, chunk_ids, n, n_chunk)?;
+        klref::RefWriter::create(p, header).with_context(|| format!("creating KL reference {}", p.display()))
+    }).transpose()?;
+    let first = n / 2;
+    let (mut nll, mut count, mut row) = (0f64, 0usize, Vec::new());
+    for c in chunk_ids.chunks_exact(n) {
+        eval::score_chunk(&mut m, c, &cancel, |_i, target, logits| {
+            anyhow::ensure!(logits.len() == nv, "{} logits, vocabulary {nv}", logits.len());
+            nll += log_probs(logits, target, &mut row);
+            if let Some(o) = &mut out { for v in &row { o.write_all(&v.to_le_bytes())?; } }
+            if let Some(w) = &mut ref_writer { w.write_logits(logits)?; }
+            count += 1;
+            Ok(())
+        })?;
+        eprint!("[{}]{:.4},", count / (n - 1 - first), (nll / count as f64).exp());
+    }
+    if let Some(o) = &mut out { o.flush()?; }
+    if let Some(w) = ref_writer { w.finish()?; }
+    println!("\nPPL = {:.4} over {n_chunk} chunks of {n} tokens ({count} scored)", (nll / count as f64).exp());
+    Ok(())
+}
+
+/// `kl` for an EXL3 Qwen4 checkpoint: re-run each saved reference chunk greedily and compare logits, with the
+/// same report (`strata.kl.v1` or Markdown table) as the GGUF path.
+fn kl_exl3(model: &Path, reference: &Path, json: bool, engine: &Engine) -> anyhow::Result<()> {
+    use rusting_strata::exl3::eval;
+    eval::check_kv_flags(&engine.kv, engine.k.as_deref(), engine.v.as_deref())?;
+    let cfg = rusting_strata::exl3::qwen4::probe(model)?;
+    let mut reader = klref::RefReader::open(reference)?;
+    let header = reader.header().clone();
+    let (n_vocab, n_ctx, n_chunks) = (header.n_vocab(), header.ctx_len(), header.n_chunks());
+    let first = n_ctx / 2;
+    eval::check_context(n_ctx, cfg.max_position_embeddings, "reference ctx")?;
+    anyhow::ensure!(cfg.vocab_size == n_vocab,
+        "reference vocabulary {n_vocab} does not match the model vocabulary {}", cfg.vocab_size);
+    let mut m = eval::open(model, engine.gpu, engine.device.first().copied().unwrap_or(0))?;
+    let cancel = rusting_strata::cancel::CancellationToken::shutdown();
+    let mut acc = eval::KlAcc::with_capacity(header.positions());
+    let mut ref_row = Vec::new();
+    for chunk in 0..n_chunks {
+        let c = header.chunk_prompt(chunk)?;
+        let targets = header.chunk_targets(chunk)?;
+        eval::score_chunk(&mut m, c, &cancel, |i, _next, logits| {
+            anyhow::ensure!(logits.len() == n_vocab, "{} logits, reference vocabulary {n_vocab}", logits.len());
+            anyhow::ensure!(reader.read_logits(&mut ref_row)?, "reference ended early at chunk {chunk} position {i}");
+            acc.compare_row(&ref_row, logits, targets[i - first])?;
+            Ok(())
+        })?;
+        eprint!("[{}] kl mean {:.4e}\r", chunk + 1, acc.mean());
+    }
+    anyhow::ensure!(reader.rows_read() == header.positions(), "reference has {} unread rows", reader.remaining());
+    print_kl_summary(&acc.summary(n_vocab, n_chunks)?, model, reference, n_ctx, json)?;
+    Ok(())
+}
+
+/// Print the `kl` summary: the `strata.kl.v1` JSON record with `--json`, else the Markdown table.
+fn print_kl_summary(summary: &klref::KlSummary, model: &Path, reference: &Path, n_ctx: usize, json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(&json!({
+            "schema": "strata.kl.v1",
+            "model": model.display().to_string(),
+            "ref": reference.display().to_string(),
+            "vocab": summary.vocab,
+            "ctx": n_ctx,
+            "chunks": summary.chunks,
+            "positions": summary.positions,
+            "kl": {
+                "median": summary.kl_median,
+                "mean": summary.kl_mean,
+                "p99": summary.kl_p99,
+                "max": summary.kl_max,
+            },
+            "ppl": {"reference": summary.ppl_ref, "candidate": summary.ppl_candidate},
+            "top1_matches": summary.top1_matches,
+            "top1_agreement": summary.top1_agreement,
+        }))?);
+    } else {
+        println!("\n| metric | value |\n|---|---:|\n| positions | {} |\n| vocab | {} |\n| chunks | {} |\n| KL median | {:.6e} |\n| KL mean | {:.6e} |\n| KL p99 | {:.6e} |\n| KL max | {:.6e} |\n| PPL reference | {:.4} |\n| PPL candidate | {:.4} |\n| top-1 agreement | {} / {} ({:.3}%) |",
+            summary.positions, summary.vocab, summary.chunks,
+            summary.kl_median, summary.kl_mean, summary.kl_p99, summary.kl_max,
+            summary.ppl_ref, summary.ppl_candidate,
+            summary.top1_matches, summary.positions, 100.0 * summary.top1_agreement);
+    }
+    Ok(())
 }
 
 /// `strata bench` for DeepSeek-V4.1 (token-at-a-time reference forward, GPU matvecs when enabled).

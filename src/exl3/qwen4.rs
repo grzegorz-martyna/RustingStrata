@@ -405,15 +405,20 @@ impl LinearW {
         }
     }
 
-    /// Keep this module resident on the device backend. No-op on CPU.
-    fn pin(&self, backend: &dyn Exl3Backend) -> Result<()> {
+    /// Keep this module resident on the device backend. Returns `true` when pinned or already pinned, `false`
+    /// when the device cache refuses admission (EXL3 modules only; dense pins are best-effort and report `true`).
+    /// No-op on CPU (always `true`).
+    fn pin(&self, backend: &dyn Exl3Backend) -> Result<bool> {
         match self {
             LinearW::Exl3(l) => backend
                 .pin_linear(l)
                 .with_context(|| format!("pinning EXL3 module {}", l.key)),
-            LinearW::Dense { key, k, n, w } => backend
-                .pin_dense(key, *k, *n, w)
-                .with_context(|| format!("pinning dense module {key}")),
+            LinearW::Dense { key, k, n, w } => {
+                backend
+                    .pin_dense(key, *k, *n, w)
+                    .with_context(|| format!("pinning dense module {key}"))?;
+                Ok(true)
+            }
         }
     }
 }
@@ -1395,6 +1400,15 @@ impl Expert {
         self.down.pin(backend)?;
         Ok(())
     }
+
+    /// Pin a routed expert's gate/up/down, attempting all three even after a refusal; `true` only when every
+    /// module was admitted (or already pinned).
+    fn pin_routed(&self, backend: &dyn Exl3Backend) -> Result<bool> {
+        let gate = self.gate.pin(backend)?;
+        let up = self.up.pin(backend)?;
+        let down = self.down.pin(backend)?;
+        Ok(gate && up && down)
+    }
 }
 
 /// MoE SwiGLU forward (`down(silu(gate(x)) * up(x))`). All-EXL3 experts take the backend's fused path;
@@ -1438,6 +1452,10 @@ pub struct MoeLayer {
     pub shared_gate: LinearW,
     pub experts: Vec<Expert>,
     pub shared: Expert,
+    /// Cumulative routed-expert selections observed across every forward (prefill and decode). Sequence resets
+    /// (`Exl3Qwen4::reset`) intentionally keep this history so persistent placement can use it; only routed
+    /// experts are counted, never the shared expert.
+    pub routed_counts: Vec<u64>,
 }
 
 impl MoeLayer {
@@ -1472,6 +1490,7 @@ impl MoeLayer {
             shared_gate,
             experts,
             shared,
+            routed_counts: vec![0; cfg.num_experts],
         })
     }
 
@@ -1479,10 +1498,13 @@ impl MoeLayer {
         swiglu_forward(backend, &ex.gate, &ex.up, &ex.down, x)
     }
 
-    fn forward(&self, backend: &dyn Exl3Backend, x: &[f32]) -> Result<Vec<f32>> {
+    fn forward(&mut self, backend: &dyn Exl3Backend, x: &[f32]) -> Result<Vec<f32>> {
         let logits = self.gate.forward(backend, x, 1)?;
         anyhow::ensure!(logits.len() == self.n_experts, "MoE router output {} != {}", logits.len(), self.n_experts);
         let (idx, weights) = route_topk(&logits, self.topk, self.norm_topk, self.routed_scaling);
+        for &e in &idx {
+            self.routed_counts[e] = self.routed_counts[e].saturating_add(1);
+        }
         let mut y = vec![0f32; self.hidden];
         for (e, w) in idx.iter().zip(weights.iter()) {
             let d = self.swiglu(backend, &self.experts[*e], x)?;
@@ -1500,6 +1522,16 @@ impl MoeLayer {
             y[j] += s * d[j];
         }
         Ok(y)
+    }
+
+    /// Routed expert indices ordered by observed routing count (descending), ties broken by lower expert index;
+    /// experts with zero observed selections are omitted. Deterministic for a given count vector.
+    pub fn ranked_experts(&self) -> Vec<usize> {
+        let mut ranked: Vec<usize> = (0..self.routed_counts.len())
+            .filter(|&e| self.routed_counts[e] > 0)
+            .collect();
+        ranked.sort_by(|&a, &b| self.routed_counts[b].cmp(&self.routed_counts[a]).then(a.cmp(&b)));
+        ranked
     }
 
     fn dense_bytes(&self) -> usize {
@@ -1541,6 +1573,13 @@ pub fn route_topk(logits: &[f32], topk: usize, norm_topk: bool, routed_scaling: 
         *v *= routed_scaling;
     }
     (idx, w)
+}
+
+/// Order routed-expert placement candidates `(count, layer_idx, expert_idx)` by observed count descending, then
+/// layer and expert index ascending so ties are deterministic.
+fn placement_order(mut items: Vec<(u64, usize, usize)>) -> Vec<(u64, usize, usize)> {
+    items.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    items
 }
 
 // ---------------------------------------------------------------------------
@@ -1825,11 +1864,40 @@ impl Exl3Qwen4 {
         Ok(())
     }
 
+    /// Persistent placement of the most-used routed experts: rank all routed `(layer, expert)` pairs by observed
+    /// routing count (descending, then layer and expert index ascending) and pin each expert's gate/up/down in
+    /// order. Stops at the first refused pin (pinned budget exhausted). No-op without a device weight cache (CPU);
+    /// already-pinned modules are cheap re-pins. Best-effort: callers log errors and never fail a request for it.
+    pub fn place_hot_experts(&self) -> Result<()> {
+        if self.backend.stats().is_none() {
+            return Ok(());
+        }
+        let mut ranked = Vec::new();
+        for (li, block) in self.layers.iter().enumerate() {
+            let moe = match block {
+                Block::Linear { moe, .. } | Block::Full { moe, .. } => moe,
+            };
+            for expert in moe.ranked_experts() {
+                ranked.push((moe.routed_counts[expert], li, expert));
+            }
+        }
+        for (_count, li, expert) in placement_order(ranked) {
+            let moe = match &self.layers[li] {
+                Block::Linear { moe, .. } | Block::Full { moe, .. } => moe,
+            };
+            if !moe.experts[expert].pin_routed(&*self.backend)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
 
-    /// Forget the sequence: clear recurrent/PLE/KV state and token history.
+    /// Forget the sequence: clear recurrent/PLE/KV state and token history. MoE routing counts are deliberately
+    /// kept (see `MoeLayer::routed_counts`) so persistent placement history survives sequence resets.
     pub fn reset(&mut self) {
         self.tokens.clear();
         for p in self.ple.iter_mut().flatten() {
@@ -1912,6 +1980,10 @@ impl Exl3Qwen4 {
                 }
             }
         }
+        // Best-effort persistent placement of the hottest routed experts; failures must never fail the request.
+        if let Err(e) = self.place_hot_experts() {
+            crate::detail!("EXL3 Qwen4: placing hot routed experts failed: {e:#}");
+        }
         Ok(logits)
     }
 
@@ -1945,8 +2017,11 @@ impl Exl3Qwen4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::exl3::format::RaggedExperts;
     use crate::exl3::safetensors::Dtype;
+    use std::collections::VecDeque;
     use std::io::Write;
+    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -2059,16 +2134,40 @@ mod tests {
         })
     }
 
+    fn tiny_config_with_moe_inter(inter: usize) -> Value {
+        let mut cfg = tiny_config();
+        cfg["text_config"]["moe_intermediate_size"] = serde_json::json!(inter);
+        cfg["text_config"]["shared_expert_intermediate_size"] = serde_json::json!(inter);
+        cfg
+    }
+
     fn build_tiny_model(spec: KvarnSpec) -> PathBuf {
+        build_tiny_model_with(spec, 64, false)
+    }
+
+    /// Tiny one-layer Qwen4 fixture. With `exl3_experts`, routed expert gate/up/down are 128x128 EXL3 modules so
+    /// placement can pin them via `pin_linear`; every other module stays dense.
+    fn build_tiny_model_with(spec: KvarnSpec, inter: usize, exl3_experts: bool) -> PathBuf {
         let dir = temp_dir("tiny");
-        std::fs::write(dir.join("config.json"), tiny_config().to_string()).unwrap();
+        std::fs::write(dir.join("config.json"), tiny_config_with_moe_inter(inter).to_string()).unwrap();
         let h = 2usize;
         let d = 128usize;
         let hd = 64usize;
-        let inter = 64usize;
         let rank = 8usize;
         let vocab = 16usize;
         let mut ts: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        if exl3_experts {
+            // 128x128 routed experts at 4-bit: 8x8 tiles of 64 u16 ring words each, unit suh/svh.
+            let mp = "model.language_model.layers.0.mlp";
+            for e in 0..2 {
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    let name = format!("{mp}.experts.{e}.{proj}");
+                    ts.push((format!("{name}.trellis"), Dtype::I16, vec![8, 8, 64], vec![0u8; 8 * 8 * 64 * 2]));
+                    ts.push(f32_tensor(&format!("{name}.suh"), vec![128], &vec![1.0; 128]));
+                    ts.push(f32_tensor(&format!("{name}.svh"), vec![128], &vec![1.0; 128]));
+                }
+            }
+        }
         let mut push = |name: &str, shape: Vec<usize>, vals: Vec<f32>| {
             ts.push(f32_tensor(name, shape, &vals));
         };
@@ -2105,9 +2204,11 @@ mod tests {
         push(&format!("{mp}.shared_expert_gate.weight"), vec![1, d], small(d, 1.0));
         for e in 0..2 {
             let ep = format!("{mp}.experts.{e}");
-            push(&format!("{ep}.gate_proj.weight"), vec![inter, d], small(inter * d, 1.1 + e as f32));
-            push(&format!("{ep}.up_proj.weight"), vec![inter, d], small(inter * d, 1.2 + e as f32));
-            push(&format!("{ep}.down_proj.weight"), vec![d, inter], small(d * inter, 1.3 + e as f32));
+            if !exl3_experts {
+                push(&format!("{ep}.gate_proj.weight"), vec![inter, d], small(inter * d, 1.1 + e as f32));
+                push(&format!("{ep}.up_proj.weight"), vec![inter, d], small(inter * d, 1.2 + e as f32));
+                push(&format!("{ep}.down_proj.weight"), vec![d, inter], small(d * inter, 1.3 + e as f32));
+            }
         }
         push(&format!("{mp}.shared_expert.gate_proj.weight"), vec![inter, d], small(inter * d, 1.4));
         push(&format!("{mp}.shared_expert.up_proj.weight"), vec![inter, d], small(inter * d, 1.5));
@@ -2444,7 +2545,7 @@ mod tests {
                 (0..inter * d).map(|i| (i as f32 * 0.23 + seed).sin()).collect(),
             ),
         };
-        let moe = MoeLayer {
+        let mut moe = MoeLayer {
             hidden: d,
             inter,
             n_experts,
@@ -2467,6 +2568,7 @@ mod tests {
                 .map(|e| expert(&format!("moe.experts.{e}"), e as f32))
                 .collect(),
             shared: expert("moe.shared_expert", 0.4),
+            routed_counts: vec![0; n_experts],
         };
         let x: Vec<f32> = (0..d).map(|i| i as f32 * 0.5 - 0.25).collect();
         let backend = CpuExl3Backend;
@@ -2491,6 +2593,67 @@ mod tests {
         }
         assert_eq!(got.len(), d);
         assert!(got.iter().zip(want.iter()).all(|(a, b)| a.to_bits() == b.to_bits()), "{got:?} vs {want:?}");
+        assert_eq!(moe.routed_counts.iter().sum::<u64>(), moe.topk as u64);
+        assert_eq!(moe.routed_counts.len(), n_experts, "only routed experts are counted");
+    }
+
+    fn routing_moe(gate_w: Vec<f32>, d: usize, n_experts: usize, topk: usize) -> MoeLayer {
+        let expert = |prefix: &str| Expert {
+            gate: dense_linear(&format!("{prefix}.gate_proj"), d, 1, vec![0.0; d]),
+            up: dense_linear(&format!("{prefix}.up_proj"), d, 1, vec![0.0; d]),
+            down: dense_linear(&format!("{prefix}.down_proj"), 1, d, vec![0.0; d]),
+        };
+        MoeLayer {
+            hidden: d,
+            inter: 1,
+            n_experts,
+            topk,
+            routed_scaling: 1.0,
+            norm_topk: true,
+            gate: dense_linear("routing.gate", d, n_experts, gate_w),
+            shared_gate: dense_linear("routing.shared_expert_gate", d, 1, vec![0.0; d]),
+            experts: (0..n_experts).map(|e| expert(&format!("routing.experts.{e}"))).collect(),
+            shared: expert("routing.shared_expert"),
+            routed_counts: vec![0; n_experts],
+        }
+    }
+
+    #[test]
+    fn moe_routing_counts_rank_experts_by_count_then_index() {
+        let d = 4usize;
+        let one_hot = |j: usize| {
+            let mut x = vec![0.0f32; d];
+            x[j] = 1.0;
+            x
+        };
+        let gate = vec![
+            4.0, 0.0, 0.0, 0.0, // expert 0
+            0.0, 4.0, 0.0, 0.0, // expert 1
+            0.0, 0.0, 4.0, 0.0, // expert 2
+            0.0, 0.0, 0.0, 4.0, // expert 3
+        ];
+        let mut moe = routing_moe(gate, d, 4, 1);
+        let backend = CpuExl3Backend;
+        moe.forward(&backend, &one_hot(0)).unwrap();
+        moe.forward(&backend, &one_hot(1)).unwrap();
+        moe.forward(&backend, &one_hot(1)).unwrap();
+        moe.forward(&backend, &one_hot(3)).unwrap();
+        assert_eq!(moe.routed_counts, vec![1, 2, 0, 1]);
+        // Count desc; the count-1 tie goes to the lower expert index; zero-count experts are omitted and the
+        // shared expert is never counted.
+        assert_eq!(moe.ranked_experts(), vec![1, 0, 3]);
+
+        // topk=2 increments every selected routed expert for a single token.
+        let gate2 = vec![
+            4.0, 0.0, 0.0, 0.0,
+            3.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ];
+        let mut moe2 = routing_moe(gate2, d, 4, 2);
+        moe2.forward(&backend, &one_hot(0)).unwrap();
+        assert_eq!(moe2.routed_counts, vec![1, 1, 0, 0]);
+        assert_eq!(moe2.ranked_experts(), vec![0, 1]);
     }
 
     #[test]
@@ -2581,9 +2744,9 @@ mod tests {
             ) -> Result<Vec<f32>> {
                 unreachable!("pin test does not run forward")
             }
-            fn pin_linear(&self, linear: &Exl3Linear) -> Result<()> {
+            fn pin_linear(&self, linear: &Exl3Linear) -> Result<bool> {
                 self.pinned.borrow_mut().push(linear.key.clone());
-                Ok(())
+                Ok(true)
             }
             fn pin_dense(&self, key: &str, _k: usize, _n: usize, _w: &DenseWeight) -> Result<()> {
                 self.pinned.borrow_mut().push(key.to_string());
@@ -2613,6 +2776,7 @@ mod tests {
                 up: dense("moe.shared_expert.up_proj"),
                 down: dense("moe.shared_expert.down_proj"),
             },
+            routed_counts: vec![0; 2],
         };
         let recorder = PinRecorder::default();
         moe.pin_hot(&recorder).unwrap();
@@ -2678,6 +2842,208 @@ mod tests {
         // Session is usable again after reset.
         let logits = m.prefill(&[1, 2]).unwrap();
         assert_eq!(logits.len(), 16);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Default)]
+    struct FakePlacementState {
+        /// Router logits handed back on each dense `...mlp.gate` call; exhausted falls back to CPU dense math.
+        gate_logits: Mutex<VecDeque<Vec<f32>>>,
+        calls: Mutex<Vec<String>>,
+        pinned: Mutex<HashSet<String>>,
+        refuse_after: Option<usize>,
+        device_cache: bool,
+    }
+
+    #[derive(Clone)]
+    struct FakePlacementBackend {
+        state: Arc<FakePlacementState>,
+    }
+
+    impl FakePlacementBackend {
+        fn new(device_cache: bool, gate_logits: Vec<Vec<f32>>, refuse_after: Option<usize>) -> Self {
+            Self {
+                state: Arc::new(FakePlacementState {
+                    gate_logits: Mutex::new(gate_logits.into()),
+                    calls: Mutex::new(Vec::new()),
+                    pinned: Mutex::new(HashSet::new()),
+                    refuse_after,
+                    device_cache,
+                }),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.state.calls.lock().unwrap().clone()
+        }
+
+        fn pinned_count(&self) -> usize {
+            self.state.pinned.lock().unwrap().len()
+        }
+    }
+
+    impl Exl3Backend for FakePlacementBackend {
+        fn name(&self) -> &'static str {
+            "fake-placement"
+        }
+
+        fn forward(
+            &self,
+            linear: &Exl3Linear,
+            _ragged: Option<&RaggedExperts>,
+            _expert_idx: usize,
+            _x: &[f32],
+            m: usize,
+        ) -> Result<Vec<f32>> {
+            Ok(vec![0.0; m * linear.n])
+        }
+
+        fn forward_dense(
+            &self,
+            key: &str,
+            k: usize,
+            n: usize,
+            w: &DenseWeight,
+            x: &[f32],
+            m: usize,
+        ) -> Result<Vec<f32>> {
+            if key.ends_with(".mlp.gate") {
+                if let Some(logits) = self.state.gate_logits.lock().unwrap().pop_front() {
+                    anyhow::ensure!(logits.len() == n, "fake router logits {} != {n} experts", logits.len());
+                    return Ok(logits);
+                }
+            }
+            w.forward_cpu(key, k, n, x, m)
+        }
+
+        fn forward_swiglu(
+            &self,
+            gate: &Exl3Linear,
+            up: &Exl3Linear,
+            down: &Exl3Linear,
+            _x: &[f32],
+        ) -> Result<Vec<f32>> {
+            anyhow::ensure!(up.n == gate.n && down.k == gate.n, "fake SwiGLU shape mismatch");
+            Ok(vec![0.0; down.n])
+        }
+
+        fn pin_linear(&self, linear: &Exl3Linear) -> Result<bool> {
+            self.state.calls.lock().unwrap().push(linear.key.clone());
+            let mut pinned = self.state.pinned.lock().unwrap();
+            if pinned.contains(&linear.key) {
+                return Ok(true);
+            }
+            if self.state.refuse_after.is_some_and(|max| pinned.len() >= max) {
+                return Ok(false);
+            }
+            pinned.insert(linear.key.clone());
+            Ok(true)
+        }
+
+        fn stats(&self) -> Option<BackendStats> {
+            self.state.device_cache.then(BackendStats::default)
+        }
+    }
+
+    fn layer0_expert_keys(expert: usize) -> Vec<String> {
+        ["gate_proj", "up_proj", "down_proj"]
+            .iter()
+            .map(|proj| format!("model.language_model.layers.0.mlp.experts.{expert}.{proj}"))
+            .collect()
+    }
+
+    fn layer0_routed_counts(m: &Exl3Qwen4) -> Vec<u64> {
+        match &m.layers[0] {
+            Block::Linear { moe, .. } | Block::Full { moe, .. } => moe.routed_counts.clone(),
+        }
+    }
+
+    fn open_exl3_expert_model_with(fake: &FakePlacementBackend) -> (Exl3Qwen4, PathBuf) {
+        let spec = KvarnSpec { id: 0, name: "kvarn_ref", k_bits: 0, v_bits: 0, group: 64 };
+        let dir = build_tiny_model_with(spec, 128, true);
+        let mut m = Exl3Qwen4::open(&dir, Exl3BackendKind::Cpu, None).unwrap();
+        m.backend = Box::new(fake.clone());
+        (m, dir)
+    }
+
+    #[test]
+    fn placement_order_ranks_count_then_layer_then_expert() {
+        let items = vec![
+            (2u64, 1usize, 0usize),
+            (2, 0, 1),
+            (2, 0, 0),
+            (5, 1, 1),
+            (1, 0, 0),
+        ];
+        assert_eq!(
+            placement_order(items),
+            vec![(5, 1, 1), (2, 0, 0), (2, 0, 1), (2, 1, 0), (1, 0, 0)]
+        );
+    }
+
+    #[test]
+    fn prefill_pins_the_most_used_routed_expert_first() {
+        // 3 tokens route to experts 1, 1, 0: counts [1, 2] -> expert 1 ranked before expert 0.
+        let logits = vec![vec![0.0, 10.0], vec![0.0, 10.0], vec![10.0, 0.0]];
+        let fake = FakePlacementBackend::new(true, logits, None);
+        let (mut m, dir) = open_exl3_expert_model_with(&fake);
+        let out = m.prefill(&[1, 2, 3]).unwrap();
+        assert_eq!(out.len(), 16);
+        assert_eq!(layer0_routed_counts(&m), vec![1, 2]);
+        let mut want = layer0_expert_keys(1);
+        want.extend(layer0_expert_keys(0));
+        assert_eq!(fake.calls(), want);
+        assert_eq!(fake.pinned_count(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placement_stops_when_admission_is_refused_mid_expert() {
+        // Only two pins are admitted: expert 1's gate/up succeed, its down is refused; all three are attempted
+        // and the loop stops before touching expert 0.
+        let logits = vec![vec![0.0, 10.0], vec![0.0, 10.0], vec![10.0, 0.0]];
+        let fake = FakePlacementBackend::new(true, logits, Some(2));
+        let (mut m, dir) = open_exl3_expert_model_with(&fake);
+        m.prefill(&[1, 2, 3]).unwrap();
+        assert_eq!(fake.calls(), layer0_expert_keys(1));
+        assert_eq!(fake.pinned_count(), 2);
+        assert!(!fake.calls().iter().any(|k| k.contains(".experts.0.")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn routing_counts_accumulate_across_prefills_with_deterministic_ties() {
+        // Prefill 1 selects expert 0 once; prefill 2 selects expert 1 once without reset.
+        let logits = vec![vec![10.0, 0.0], vec![0.0, 10.0]];
+        let fake = FakePlacementBackend::new(true, logits, None);
+        let (mut m, dir) = open_exl3_expert_model_with(&fake);
+        m.prefill(&[1]).unwrap();
+        let first = fake.calls();
+        assert_eq!(first, layer0_expert_keys(0));
+        assert_eq!(layer0_routed_counts(&m), vec![1, 0]);
+        // Accumulated counts are [1, 1]: the tie breaks to expert 0 (lower index) first, then expert 1. Expert 0
+        // is already pinned, so it is a cheap re-pin; only counts surviving the first prefill produce this order.
+        m.prefill(&[2]).unwrap();
+        assert_eq!(layer0_routed_counts(&m), vec![1, 1]);
+        let all = fake.calls();
+        assert_eq!(&all[..first.len()], &first[..]);
+        let mut want_second = layer0_expert_keys(0);
+        want_second.extend(layer0_expert_keys(1));
+        assert_eq!(&all[first.len()..], &want_second[..]);
+        assert_eq!(fake.pinned_count(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn placement_is_skipped_without_a_device_weight_cache() {
+        let logits = vec![vec![0.0, 10.0]];
+        let fake = FakePlacementBackend::new(false, logits, None);
+        let (mut m, dir) = open_exl3_expert_model_with(&fake);
+        m.prefill(&[1]).unwrap();
+        assert_eq!(layer0_routed_counts(&m), vec![0, 1], "counts are still recorded on the host");
+        assert!(fake.calls().is_empty(), "no routed pins without a device cache");
+        m.place_hot_experts().unwrap();
+        assert!(fake.calls().is_empty(), "direct placement is also a no-op without a device cache");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
