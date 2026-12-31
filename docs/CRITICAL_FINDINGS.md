@@ -1,5 +1,15 @@
 # Critical findings outside the EXL3 Qwen4 implementation scope
 
+Status (updated 2026-12-31, after the fork wrap-up):
+
+| Finding | Severity | Status |
+|---|---|---|
+| 1. `serve::gone()` `O_NONBLOCK` race | Critical | **Fixed** in `src/serve.rs`: non-blocking `recv(MSG_PEEK \| MSG_DONTWAIT)` probe on Unix (never changes the socket mode), old probe kept only for non-Unix; `libc` added as a Unix dependency; 5 `gone_tests`. |
+| 2. safetensors `weight_map` shard path traversal | High | **Fixed** in `src/exl3/safetensors.rs`: `validate_shard_name` + `confine_to_checkpoint` for index shards, index file, sidecars and scanned shards; 11 new tests. Residual: TOCTOU (confinement canonicalizes before opening). |
+| 3. Pre-auth buffering/thread exhaustion | High | **Open** — not addressed; tracked as item 3 of the fork ROADMAP. |
+
+The original review text below is kept for reference (line numbers are from the review checkout).
+
 Reviewed 2026-12-31 at commit `adb4d3e5` plus the working tree (which was moving while this
 review ran: `src/exl3/qwen4.rs`, `src/exl3/backend.rs`, `src/cuda/exl3.rs`, `src/cuda/exl3_kernels.cu`,
 `src/main.rs`, `docs/USAGE.md`, `docs/exl3-qwen4-impl.md` and the untracked `src/exl3/generate.rs` were being
@@ -19,6 +29,8 @@ body-buffering issue below is the only DoS-adjacent item reported; the documente
 ## Finding 1
 
 **Severity:** Critical
+
+**Status:** Fixed (see the table above).
 
 **Title:** `serve::gone()` flips `O_NONBLOCK` on a socket shared by the watcher and the handler; a concurrent
 call can block in `peek()` on the model thread and wedge the whole server, and concurrent writes can fail with
@@ -85,6 +97,8 @@ that retries `WouldBlock` under the existing read/write deadlines.
 
 **Severity:** High
 
+**Status:** Fixed (see the table above).
+
 **Title:** safetensors `model.safetensors.index.json` shard names are joined without confinement, so a
 malicious checkpoint can make the EXL3 loader open files outside the checkpoint directory.
 
@@ -116,6 +130,8 @@ canonicalize the checkpoint directory plus shard path to ensure the result is in
 ## Finding 3
 
 **Severity:** High
+
+**Status:** Open.
 
 **Title:** Unauthenticated connections are fully buffered and each gets its own thread before any key check;
 with the default unlimited `--max-waiting`, strangers can hold unbounded memory/threads and even with a limit

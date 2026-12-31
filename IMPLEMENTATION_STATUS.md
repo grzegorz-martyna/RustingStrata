@@ -90,6 +90,15 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - `src/cuda/mod.rs`, `src/vulkan/mod.rs`, `src/hip/mod.rs`: KVarN names map to sentinel mode 8; `ensure_kv_supported` rejects modes > 7 at CUDA `Gpu::with_kv_modes`, Vulkan and HIP device creation before compile/allocation with a clear message (use legacy format or CPU reference; EXL3 Qwen4 uses `STRATA_EXL3_KVARN`). 2 cuda tests.
 - Docs audit: fixed the findings from the read-only doc audit (README model list/KVarN/KV options, USAGE command table/KV section/Vulkan `q5`+`STRATA_VK_TURBO`/host KV `q5`, QUANTIZATION API names and caveat, CALIBRATION chunk list/defaults/field note, MODELS score list, VISION video wording, docs index `INTEL_ARC.md`, BENCHMARKS anchor and historical env vars, ROADMAP model-formats bullet). Source fixes from the audit: `arch_default_chunk` now uses Raon's 256 default (matching `own_chunk`); `calibrate`'s ignored `--split` and `bench`'s recorded seed are stated in the help text.
 
+## Fork wrap-up: expert prefetch, critical findings, fork roadmap (2026-12-31, fourth pass)
+
+- `src/exl3/backend.rs`, `src/exl3/qwen4.rs`: `Exl3Backend::prefetch_linear` (default no-op; CPU no-op) and `MoeLayer.last_routed` (previous token's routed experts, top-k order, kept across reset). `Exl3Qwen4::forward_token` calls `layers[i].prefetch(backend)` at the start of every layer, before PLE/attention/GDN compute; prefetch errors are logged with `detail!` and never fail the token. 3 qwen4 tests (prefetch order on a fake backend, first-token no-op, `last_routed` updates and replacement, failure tolerance) + 1 backend test.
+- `src/cuda/mod.rs`, `src/cuda/exl3.rs`: dedicated `Gpu.pf` prefetch stream (forked at construction and in `share()`); `STRATA_EXL3_PREFETCH` enables prefetch when set and not `"0"` (default off, logged when on). `prefetch_linear_impl` skips disabled/already-cached/oversized modules, evicts only unpinned LRU entries, queues the weight copies on `pf` (allocations stay ordered on the main stream via one `pf.join(main)` event), records a completion event stored in `DeviceLinear.ready`, and inserts the entry unpinned immediately. First use (`device_linear`/`pin_linear_impl` cache hit) makes the main stream wait on the pending event; `Drop for DeviceLinear` host-synchronizes a still-pending event before the buffers free. 2 cuda tests (env switch parsing; no-event drop keeps the tracker exact). GPU runtime path is compile/NVRTC-verified only (no device on this host); no speedup measured.
+- `src/serve.rs`, `Cargo.toml`: critical finding 1 fixed. `serve::gone()` on Unix is now `recv(MSG_PEEK | MSG_DONTWAIT)` via `libc` (new Unix-only dependency, already in `Cargo.lock`) — it never touches the socket's blocking mode, so the watcher/handler race that could wedge the model thread or truncate replies is gone. Semantics preserved: 0 = closed, `EAGAIN`/`EWOULDBLOCK` = open, other errnos = gone, data left unread (`MSG_PEEK`); `EINTR` retried 8x then open. The non-Unix fallback keeps the old probe (documented). 5 new `gone_tests` (open stays blocking; old code's mode-reset failure pinned red; peer shutdown; pending data unread; concurrent probes neither block nor change the mode).
+- `src/exl3/safetensors.rs`: critical finding 2 fixed. `validate_shard_name` rejects empty/NUL/backslash/absolute/prefix/`.`/`..` shard names, and `confine_to_checkpoint` canonicalizes and requires the index, every `weight_map` shard, the standardized sidecars and every scanned `*.safetensors` to resolve to a regular file inside the canonical checkpoint root (symlinks resolving inside allowed, outside rejected; missing shards get a clear error). 11 new tests (valid nested shards, `../`, absolute, `..\`/`C:\`, empty/`.`/NUL, missing, symlinked index/sidecar/scanned shard escaping).
+- `docs/CRITICAL_FINDINGS.md` now carries a status table (1 fixed, 2 fixed with a TOCTOU residual note, 3 open) and per-finding status lines. `ROADMAP.md` was rewritten as the fork's roadmap: fork status table, three remaining items, a CUDA-host verification checklist, and the inherited upstream items marked as not fork priorities.
+- Docs: README (prefetch + shard confinement in the EXL3 row), `docs/exl3-qwen4-impl.md` (prefetch semantics, updated limits), `docs/QUANTIZATION.md` (caveat), `docs/USAGE.md` (EXL3 env-var table incl. `STRATA_EXL3_PREFETCH`).
+
 ## Verification done
 
 - `cargo check --all-targets` passed after all edits including `Cmd::Exl3` integration.
@@ -116,27 +125,18 @@ Validated against the real `spiritbuun/Qwen4-35B-A3B-EXL3-KFC-3.00bpw` metadata 
 - 2026-12-31 second pass: `cargo check --all-targets` exit 0 (no warnings); `cargo test --lib --profile dev exl3::` -> 101 passed, 1 ignored (includes `cuda::exl3` 14, `exl3::backend` 6, `exl3::qwen4` 18, `exl3::generate` 6, `exl3::eval` 11, `exl3::parity` 6); `cargo test --bin rustingstrata --profile dev` -> 111 passed; `cargo build --release` exit 0. Synthetic-checkpoint CPU CLI smoke via `eval` helpers covered bench JSON/Markdown, perplexity `--ref-out`/`--kld-base`, kl self-reference and the error paths. Not run: real-checkpoint CPU bench/perplexity/kl (minutes per token on this host) and any CUDA runtime path (no NVIDIA device; parity tests skipped).
 - Real-checkpoint EXL3 `bench` CPU smoke (release binary, local `Qwen4-35B-A3B-exl3-3.17bpw`, no GPU): `bench --pp 2 --tg 1 --warmup 0 --reps 1 --json` exited 0 in 116.6 s, `strata.bench.v1` record with `backend:"cpu"`, `ctx:1048576`, `kv:"kvarn4v2"`, `mtp:0`, `peak_ram_mib:4851`, no drafts/expert/VRAM fields. At ~1 min per CPU token the 2-token prefill rate rounds to `0.0` tok/s at one decimal, and `--tg 1` has no post-pick decode step (a short-bench artifact shared with the GGUF bench path); real speed figures need a GPU.
 - 2026-12-31 third pass: `cargo check --all-targets` exit 0; `cargo test --lib --profile dev kvarn::` -> 30 passed; `cargo test --lib --profile dev model::` -> 62 passed (4 new KVarN tests); `cargo test --bin rustingstrata --profile dev` -> 117 passed (6 new parser tests); `cargo test --lib --profile dev cuda::` -> 63 passed, 4 failed (environment: `cuda_qsa_gather_turbo_pairs_match_masked_attention` needs a CUDA device; `nvrtc_compiles_full_source_for_sm61/sm70/sm75` hit host ptxas `Unresolved extern function '_Z6__dp4aiii'`; both new KVarN tests pass). Full `cargo test --lib --profile dev` additionally fails `sandbox::tests::real_folder_refusals` on this host (657 passed, 5 failed, 11 ignored) — pre-existing host/environment failures unrelated to this pass; no real GGUF model file is present on this host, so KVarN `--kv` was exercised via the tiny synthetic qwen3 fixture and CLI parser tests, not an end-to-end CLI run.
+- 2026-12-31 fourth pass: `cargo check --all-targets` exit 0; `cargo test --lib --profile dev serve::` -> 32 passed (includes 5 `gone_tests`); `cargo test --lib --profile dev exl3::` -> 117 passed, 1 ignored (qwen4 20, backend 7, safetensors 13, cuda::exl3 16, generate 6, eval 11, parity 6); `cargo test --bin rustingstrata --profile dev` -> 117 passed; `cargo build --release` exit 0. Full lib suite state is unchanged from the third pass apart from the new tests (678 passing in subagent runs; the same 5 environment-only failures remain: 4 `cuda::tests` needing a device/NVRTC-arch and `sandbox::tests::real_folder_refusals`). CUDA prefetch/parity paths are compile-verified only on this host; see the ROADMAP's CUDA-host verification checklist.
 
-## Remaining tasks (in order)
+## Remaining tasks
 
-1. **Full EXL3 and KVarN implementation** (in progress; done: dense checkpoint-precision CUDA path, fused
-   expert SwiGLU, pinned hot modules + auto device budget + stats, persistent routing-count placement of hot
-   routed experts with pin headroom, `generate`/`chat` dispatch, `bench`/`perplexity`/`kl` on EXL3 directories,
-   CUDA/CPU parity harness):
-   - Move attention/GDN/PLE/norm/MoE routing math, KVarN tile quantize/dequantize/attention and ring-codec
-     token-embedding/ngram decode onto CUDA; remove per-linear host<->device activation copies.
-   - Add cross-layer expert prefetch/async uploads (placement exists: the hottest routed experts by observed
-     routing counts are pinned after each successful prefill; unpinned experts stay LRU).
-   - Run the CUDA/CPU parity harness on hardware, real-checkpoint `generate`/`chat`/`bench`/`perplexity`/`kl`
-     runs, and add hardware results to docs.
-2. **Make KVarN part of the normal `--kv` args**:
-   - Done this pass: KVarN names through `--kv`/`--k`/`--v` (presets, explicit specs, K/V combination, router/preset
-     files), validation/mixed-side errors, CUDA/HIP/Vulkan rejection, `calibrate` rejection, and the CPU reference
-     GGUF KV cache (`Model` with `TilePool` tiles, f32 stage, per-call dequantize; `kvarn_ref` matches f32 within
-     f16 tolerance).
-   - Remaining: integrate `TilePool`/KVarN tiles into the GGUF GPU `gpu_model` KV allocation and attention kernels
-     (tile store/materialize/attention, workspace/capacity accounting, hardware parity/benchmarks); the CPU
-     reference path currently dequantizes referenced tiles per call and does not use prefix sharing/rollback.
-3. **Clean up and fix all documentation** (done this pass: every doc audited against the CLI/runtime, the findings
-   applied, and README/status/roadmap/usage/quantization/server updated for the EXL3 and KVarN work; keep docs in
-   sync with future changes).
+The fork's remaining work is tracked in [ROADMAP.md](ROADMAP.md), now the fork-specific roadmap:
+
+1. EXL3 Qwen4 fully device-resident runtime (CUDA math for attention/GDN/PLE/norms/routing/KVarN tiles/ring-codec
+   decode, no per-linear host<->device activation copies; requires an NVIDIA host to validate).
+2. KVarN in the GGUF GPU KV path (tile store/materialize/attention kernels, allocation/capacity accounting, then
+   lifting the `ensure_kv_supported` rejection for the supported combinations).
+3. Critical finding 3 (pre-auth connection buffering/thread exhaustion; `docs/CRITICAL_FINDINGS.md`).
+
+Everything else on the old list is done: EXL3 dense/CUDA weights + prefetch + routing-count placement, the
+evaluation CLI (`serve`/`generate`/`chat`/`bench`/`perplexity`/`kl`), KVarN `--kv` selection and the CPU reference
+GGUF KV cache, critical findings 1-2, and the full documentation audit.

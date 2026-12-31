@@ -37,6 +37,13 @@ handle on the first `--device` (`Exl3BackendKind::Cuda`), otherwise the CPU refe
   that order until the device cache refuses a pin. It runs only when the backend reports a device weight cache
   (`stats().is_some()`), is best-effort (errors are logged, never fail the request), and decode-only sessions
   place on their next prefill.
+- Opt-in async routed-expert prefetch (`STRATA_EXL3_PREFETCH`, default off): each `MoeLayer` remembers the last
+  token's routed experts (`last_routed`, top-k order). At the start of every layer's compute `forward_token`
+  calls the backend's `prefetch_linear` for those experts' gate/up/down, so on CUDA the uploads are queued on a
+  dedicated prefetch stream while the layer's attention/GDN work runs. A prefetched cache entry carries a
+  pending event; the main stream waits on it before the first kernel use, and eviction/drop synchronizes it
+  before the device buffers are freed. Prefetch is best-effort (errors are logged), never evicts pinned entries,
+  and skips modules larger than the whole cache budget. CPU/fake backends treat it as a no-op.
 - Pinned entries are never evicted. Pinning is admitted only while `pinned + incoming + headroom <= budget`,
   where `headroom = min(budget/8, 64 MiB)` is reserved for unpinned expert uploads; a refused absent module is not
   uploaded. Modules beyond the cap stay in the evictable LRU, so a small GPU degrades to LRU behaviour instead of
@@ -74,7 +81,8 @@ with `--gpu`, first `--device` only):
   token-embedding/ngram decode still run on CPU.
 - Each linear call still copies activations host<->device; only the expert SwiGLU triple is fused on the device.
 - Routed experts are placed into the pinned set from observed routing counts after prefill; unpinned experts
-  follow the LRU and there is no prefetch/async upload.
+  follow the LRU. `STRATA_EXL3_PREFETCH=1` adds async prefetch of the previous token's routed experts for CUDA
+  (implemented, not yet speed-measured on hardware).
 - CUDA/CPU numeric parity has not been run in this environment (no NVIDIA driver); `src/exl3/parity.rs` carries
   the EXL3/dense/SwiGLU parity tests and skips cleanly without a device. Tests here cover CPU math, cache/policy
   logic, synthetic Qwen4/generate/eval fixtures and NVRTC compilation.

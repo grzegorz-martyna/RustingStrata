@@ -56,6 +56,12 @@ bench record is the same `strata.bench.v1` schema: `ctx` is the checkpoint's max
 name, `mtp` is 0, and there are no drafts/expert/VRAM fields. `max(pp) + tg`, `--ctx-len` and the reference
 context must fit the checkpoint's max context.
 
+| EXL3 environment variable | What it does |
+|---|---|
+| `STRATA_EXL3_KVARN` | KVarN spec for EXL3 Qwen4 full-attention KV (default `kvarn4v2`). |
+| `STRATA_EXL3_GPU_CACHE_MB`, `STRATA_EXL3_GPU_RESERVE_MB` | CUDA device weight-cache budget override, and the reserve kept free for activations when the budget is auto-sized (default 512 MiB, capped at a quarter of free). |
+| `STRATA_EXL3_PREFETCH=1` | Opt-in async prefetch of the previous token's routed experts on CUDA (dedicated stream; default off). |
+
 `serve` adds each answered chat to `usage.json` next to the default models folder
 (`~/.local/share/rusting_strata/usage.json` on Linux). Servers sharing that folder use `usage.json.lock` to take turns
 updating the totals. To reset `stats`, stop the servers and delete only `usage.json`.
